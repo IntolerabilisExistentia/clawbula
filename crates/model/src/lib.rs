@@ -795,7 +795,6 @@ impl PathModel {
 
     /// Sends tunnel traffic to the current remote and records it for the known-remotes check.
     fn send_tunnel(&self, s: &mut State, x: usize, kind: Kind) {
-        s.sides[x].timers.sent(timers::stamp(s.now), kind.is_data());
         match s.sides[x].m.remote() {
             Remote::Direct(r) => {
                 if self.cfg.liar != Some(x) {
@@ -804,7 +803,11 @@ impl PathModel {
                 self.send(s, x, Some(r), kind);
             }
             Remote::Relay => self.send(s, x, None, kind),
-            Remote::None => {}
+            Remote::None => {
+                if s.sides[x].timers.sent(timers::stamp(s.now), kind.is_data()) {
+                    s.sides[x].mark = s.sides[x].next_id;
+                }
+            }
         }
     }
 
@@ -1416,7 +1419,73 @@ impl Model for PathModel {
         let remotes = SIDES.map(|x| s.sides[x].m.remote());
         let mut c = s.check.clone();
         c.step(challenging, remotes, &ModelWorld { m: self, s: &s });
+        c.retain_tokens(|x, t| {
+            s.flight.iter().any(|p| match p.kind {
+                Kind::Probe(pt) => p.to as usize != x && pt == *t,
+                Kind::Reply(rt) => p.to as usize == x && rt == *t,
+                _ => false,
+            })
+        });
         s.check = c;
+        let now_stamp = timers::stamp(s.now);
+        for x in SIDES {
+            let live_tokens = s.sides[x].m.challenging()
+                || !s.sides[x].m.probes().is_empty()
+                || s.flight.iter().any(|p| match p.kind {
+                    Kind::Probe(t) | Kind::Reply(t) => t[0] == x as u8,
+                    _ => false,
+                });
+            if !live_tokens {
+                s.sides[x].tokens = 0;
+            }
+            // Zero timer slots never read by `PathModel` and dead `dead_since` state.
+            let t = &s.sides[x].timers;
+            t.armed_at.put(0);
+            t.rx_first.put(0);
+            t.declared_dead.put(0);
+            if s.sides[x].m.answered().is_none() {
+                t.peer_data.put(0);
+            }
+            let recent = t.last_rx.get().max(t.last_tx.get());
+            t.last_rx.put(recent);
+            t.last_tx.put(recent);
+            if t.dead_since().is_none() {
+                t.tx_first.put(0);
+                if t.last_answer.get() < now_stamp {
+                    t.last_answer.put(0);
+                }
+            }
+            // Order-preserving compression of live packet IDs originating from `x`:
+            // preserves all `<`/`==`/`>` comparisons for `mark`, `top_id`, `id`,
+            // `ack`, and replay dedup while keeping `next_id` intact for `no storm`.
+            let o = other(x);
+            let mut ids: Vec<u16> = Vec::with_capacity(s.flight.len() + 2);
+            ids.push(s.sides[x].mark);
+            if let Some(tid) = s.sides[o].top_id {
+                ids.push(tid);
+            }
+            for p in &s.flight {
+                if p.to as usize == o {
+                    ids.push(p.id);
+                } else if p.ack > 0 {
+                    ids.push(p.ack - 1);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            let rank = |v: u16| ids.binary_search(&v).expect("live id") as u16;
+            s.sides[x].mark = rank(s.sides[x].mark);
+            if let Some(tid) = &mut s.sides[o].top_id {
+                *tid = rank(*tid);
+            }
+            for p in &mut s.flight {
+                if p.to as usize == o {
+                    p.id = rank(p.id);
+                } else if p.ack > 0 {
+                    p.ack = rank(p.ack - 1) + 1;
+                }
+            }
+        }
         s.flight.sort();
         Some(s)
     }

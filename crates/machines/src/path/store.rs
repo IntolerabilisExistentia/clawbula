@@ -21,6 +21,14 @@ pub trait Set<A>: Clone + Eq + Hash + Debug + Default {
     fn union(&mut self, o: &Self);
     fn is_empty(&self) -> bool;
     fn iter(&self) -> impl Iterator<Item = A> + '_;
+    /// Visits each address in set order. Overridden by bitset models under Kani
+    /// with a flat `0..32` concrete-index loop so CBMC avoids symbolic barrel
+    /// shifters and `trailing_zeros` carry chains.
+    fn for_each(&self, mut f: impl FnMut(A)) {
+        for a in self.iter() {
+            f(a);
+        }
+    }
     /// Retains up to `n` addresses with the highest `key` (breaking ties by
     /// set order) while preserving the set's iteration order.
     fn best<K: Ord>(self, n: usize, key: impl Fn(A) -> K) -> Self;
@@ -45,6 +53,12 @@ pub trait Table<T: Types>: Clone + Eq + Hash + Debug + Default {
     fn forget_proofs(&mut self, keep: Option<T::Addr>);
     /// Iterates over `(addr, proven_at)` entries in address order.
     fn proofs(&self) -> impl Iterator<Item = (T::Addr, T::Stamp)> + '_;
+    /// Visits each `(addr, proven_at)` entry in address order.
+    fn for_each_proof(&self, mut f: impl FnMut(T::Addr, T::Stamp)) {
+        for (a, t) in self.proofs() {
+            f(a, t);
+        }
+    }
     fn reflexive(&self, a: T::Addr) -> Option<T::Stamp>;
     fn reflect(&mut self, a: T::Addr, at: T::Stamp);
     fn unreflect(&mut self, a: T::Addr);
@@ -134,6 +148,16 @@ impl Set<u8> for u32 {
     }
     fn iter(&self) -> impl Iterator<Item = u8> + '_ {
         bits(*self)
+    }
+    #[cfg(kani)]
+    fn for_each(&self, mut f: impl FnMut(u8)) {
+        let mut a = 0u8;
+        while a < 32 {
+            if *self & (1u32 << a) != 0 {
+                f(a);
+            }
+            a += 1;
+        }
     }
     fn best<K: Ord>(self, _n: usize, _key: impl Fn(u8) -> K) -> u32 {
         self

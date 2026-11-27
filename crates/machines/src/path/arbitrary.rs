@@ -67,7 +67,7 @@ pub fn time() -> Instant {
     Instant::from_nanos(BASE.as_nanos() + kani::any::<u64>() % SPAN)
 }
 
-fn maybe<T>(f: impl FnOnce() -> T) -> Option<T> {
+pub fn maybe<T>(f: impl FnOnce() -> T) -> Option<T> {
     if kani::any() { Some(f()) } else { None }
 }
 
@@ -83,7 +83,7 @@ fn remote() -> Remote<Addr> {
     }
 }
 
-fn class() -> Class {
+pub fn class() -> Class {
     match kani::any::<u8>() % 4 {
         0 => Class::Relay,
         1 => Class::Public,
@@ -106,7 +106,7 @@ fn recent<const N: usize>() -> Recent<N> {
     r
 }
 
-fn subset() -> Addrs<Addr> {
+pub fn subset() -> Addrs<Addr> {
     let mut s = List::new();
     if kani::any() {
         s.push(ADDRS[0]);

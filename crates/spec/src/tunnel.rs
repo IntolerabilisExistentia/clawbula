@@ -374,14 +374,17 @@ impl Held for Tunnel {
     }
 }
 
-/// Session machine contract assumed by member proofs and verified by
-/// `proofs::tunnel_*`: from an idle state (no attempt, no sessions), only
-/// `Want`, `Answered`, or `Install` can create state or emit sends.
+/// Zero-overflow action flag recorder for Kani `tunnel::contract` proofs.
 #[cfg(kani)]
-pub fn contract(before: &Tunnel, ev: Event, after: &Tunnel, out: &Actions) -> bool {
-    let idle = |t: &Tunnel| t.attempt().is_none() && t.first_held().is_none();
-    let sends = |a: &Action| {
-        matches!(
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sent {
+    pub sends: bool,
+}
+
+#[cfg(kani)]
+impl Out<Action> for Sent {
+    fn push(&mut self, a: Action) {
+        if matches!(
             a,
             Action::Build { .. }
                 | Action::Send { .. }
@@ -389,8 +392,18 @@ pub fn contract(before: &Tunnel, ev: Event, after: &Tunnel, out: &Actions) -> bo
                 | Action::Test(_)
                 | Action::Keepalive(_)
                 | Action::Installed(_)
-        )
-    };
+        ) {
+            self.sends = true;
+        }
+    }
+}
+
+/// Session machine contract assumed by member proofs and verified by
+/// `proofs::tunnel_*`: from an idle state (no attempt, no sessions), only
+/// `Want`, `Answered`, or `Install` can create state or emit sends.
+#[cfg(kani)]
+pub fn contract(before: &Tunnel, ev: Event, after: &Tunnel, sent: Sent) -> bool {
+    let idle = |t: &Tunnel| t.attempt().is_none() && t.first_held().is_none();
     let makes = matches!(ev, Event::Want | Event::Answered(_) | Event::Install(_));
-    !idle(before) || makes || (idle(after) && !out.any(|a| sends(&a)))
+    !idle(before) || makes || (idle(after) && !sent.sends)
 }

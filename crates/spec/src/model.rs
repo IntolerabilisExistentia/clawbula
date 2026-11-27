@@ -105,6 +105,16 @@ impl path::Table<Model> for Table {
     fn proofs(&self) -> impl Iterator<Item = (Addr, ())> + '_ {
         Proofs(self.proofs)
     }
+    #[cfg(kani)]
+    fn for_each_proof(&self, mut f: impl FnMut(Addr, ())) {
+        let mut a = 0u8;
+        while a < 32 {
+            if self.proofs & (1u32 << a) != 0 {
+                f(a, ());
+            }
+            a += 1;
+        }
+    }
     fn reflexive(&self, a: Addr) -> Option<()> {
         has(self.reflexive, a)
     }
@@ -372,6 +382,7 @@ mod proofs {
             assert!(u.len() == (m | alpha_set(&o)).count_ones() as usize, "union: each once");
             let capped = s.clone().best(code::MAX_CANDIDATES, |b| alpha(b));
             assert!(capped == s, "the cap");
+            kani::cover!(true, "a set");
         }
     }
 
@@ -468,6 +479,7 @@ mod proofs {
             }
             assert!(alpha_table(&p) == t);
             assert!(!<Paths as code::Table<Node>>::crowded(&p) && !t.crowded());
+            kani::cover!(true, "a table");
         }
     }
 
@@ -566,6 +578,7 @@ mod proofs {
                 }
             }
             assert!(alpha_probes(&l) == q);
+            kani::cover!(true, "probes");
             core::mem::forget(l);
         }
     }
@@ -576,6 +589,7 @@ mod proofs {
             let s = any_set(3);
             let c = code::Candidates::new(&s.list().to_vec());
             assert_eq!(alpha_set(&code::Cands::<Addrs>::set(&c)), alpha_set(&s));
+            kani::cover!(true, "cands");
         }
     }
 }

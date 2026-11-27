@@ -10,7 +10,7 @@
 use clawbula_machines::path::{self as pcode, Change};
 use clawbula_machines::types::Out;
 
-use super::{any_tunnel, small, timely, tunnel_event};
+use super::{any_tunnel, timely, tunnel_event};
 use crate::model::Model;
 use crate::net::Addr;
 use crate::path::{Kept, Now, Part, Path, Remote, Tokens, View as PathView};
@@ -333,10 +333,9 @@ impl Out<pcode::Action<Model>> for Asked {
 
 fn any_path() -> (Path, PathView, Now) {
     let p: Path = kani::any();
-    kani::assume(p.small());
+    kani::assume(p.kept());
     let v: PathView = kani::any();
-    let sets = [v.onlink, v.private, v.v6, v.allowed, v.usable, v.known];
-    kani::assume(sets.iter().all(|&s| small(s)) && v.mutant.is_none());
+    kani::assume(v.mutant.is_none());
     let now: Now = kani::any();
     kani::assume(timely(&p, &now));
     (p, v, now)
@@ -363,7 +362,7 @@ fn part(p: &mut Path, part: Part<Addr>, v: &PathView, now: &mut Now) -> Asked {
 /// Machine half of `suspicion`: `Part::Check` with a direct remote, unanswered
 /// data, and `now.suspect` starts a challenge and sends a challenge probe.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_suspicion() {
     let (mut p, v, mut now) = any_path();
     let r = direct(&p);
@@ -378,7 +377,7 @@ fn path_suspicion() {
 /// Machine half of `death`: `Part::ChallengeTimers` past the deadline moves off
 /// the challenged direct remote to a previously proven direct path, relay, or none.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_death() {
     let (mut p, v, mut now) = any_path();
     kani::assume(p.challenge().is_some() && now.deadline);
@@ -400,14 +399,13 @@ fn path_death() {
 /// from anywhere other than the current direct remote keeps that remote and
 /// ensures a challenge is running (emitting a probe if none was running).
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_handshake_challenges() {
     let (mut p, v, mut now) = any_path();
     let r = direct(&p);
     let from = if kani::any() { Some(id()) } else { None };
     kani::assume(from != Some(r));
     let cands: Set = kani::any();
-    kani::assume(small(cands));
     let ran = p.challenge().is_some();
     let ev = crate::path::Event::Handshake {
         from,
@@ -428,7 +426,7 @@ fn path_handshake_challenges() {
 /// Machine half of `resume_marks`: `IdleResume` on a direct remote keeps the
 /// remote and marks it resumed for the next tick.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_resume_marks() {
     let (mut p, v, mut now) = any_path();
     let r = direct(&p);
@@ -441,7 +439,7 @@ fn path_resume_marks() {
 /// Verifies `NetworkChange` on an idle tunnel defers the change without altering
 /// the remote or sending probes.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_change_held() {
     let (mut p, v, mut now) = any_path();
     kani::assume(!now.in_use);
@@ -456,16 +454,15 @@ fn path_change_held() {
 /// Verifies `TrafficCheck` or `IdleResume` promotes a deferred network change
 /// to `Change::Due`.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(5)]
 fn path_change_used() {
     let (mut p, v, mut now) = any_path();
     kani::assume(p.change() != Change::No);
-    let ev = if kani::any() {
-        crate::path::Event::TrafficCheck
+    if kani::any() {
+        step(&mut p, crate::path::Event::TrafficCheck, &v, &mut now);
     } else {
-        crate::path::Event::IdleResume
-    };
-    step(&mut p, ev, &v, &mut now);
+        step(&mut p, crate::path::Event::IdleResume, &v, &mut now);
+    }
     assert!(p.change() == Change::Due, "not due");
     kani::cover!(true, "a use");
 }
@@ -475,7 +472,7 @@ fn path_change_used() {
 /// change already moved off it) and schedules an immediate round for any due
 /// network change.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn path_use_due() {
     let (mut p, v, mut now) = any_path();
     let resumed = p.resumed();

@@ -431,20 +431,11 @@ impl Kept for Path {
 
     #[cfg(any(kani, feature = "check"))]
     fn small(&self) -> bool {
+        // Bound only the sets that `PeerPath<Model>` actually iterates over;
+        // non-iterated sets (`failing`, `retry`, `second`, `third`, `after`,
+        // `renewed`, `seen`) are queried only by bit-test and stay unconstrained.
         let (t, q) = (self.paths(), self.probes());
-        let sets = [
-            self.peer(),
-            t.proofs,
-            t.reflexive,
-            t.failing,
-            t.retry,
-            q.probing,
-            q.second,
-            q.third,
-            q.after,
-            q.renewed,
-            self.seen(),
-        ];
+        let sets = [self.peer(), t.proofs, t.reflexive, q.probing];
         sets.iter().all(|s| s.count_ones() <= 3) && self.kept()
     }
 
@@ -454,6 +445,34 @@ impl Kept for Path {
             && self.challenge().is_none_or(|c| {
                 c.tries <= PROBE_TRIES && matches!(self.remote(), Remote::Direct(_))
             })
+    }
+}
+
+/// Zero-overflow bitset recorder of emitted probe/reply targets for Kani
+/// `path::contract` proofs (avoids fixed-capacity array overflow and symbolic
+/// array indexing in CBMC).
+#[cfg(kani)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Probed {
+    pub targets: Set,
+    pub bad_addr: bool,
+}
+
+#[cfg(kani)]
+impl Out<code::Action<Model>> for Probed {
+    fn note(&mut self, _a: impl FnOnce() -> code::Action<Model>) {}
+
+    fn push(&mut self, a: code::Action<Model>) {
+        match a {
+            code::Action::Probe { to, .. } | code::Action::ProbeReply { to, .. } => {
+                if to < 32 {
+                    self.targets |= bit(to);
+                } else {
+                    self.bad_addr = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -472,7 +491,7 @@ pub fn contract(
     v: &View,
     open: Set,
     after: &Path,
-    out: &Actions,
+    probed: Probed,
 ) -> [bool; 4] {
     let src = match ev {
         Event::Rx { from, .. }
@@ -499,12 +518,7 @@ pub fn contract(
     };
     let isolated = v.allowed == 0 && src.is_none() && iso(before);
     let within = held(before) & !open == 0 && handshake_open;
-    let probes = |inside: Set| {
-        out.all(|a| match a {
-            Action::Probe { to, .. } | Action::ProbeReply { to, .. } => inside & bit(to) != 0,
-            _ => true,
-        })
-    };
+    let probes = |inside: Set| !probed.bad_addr && probed.targets & !inside == 0;
     [
         (after.paths().proofs | direct(after)) & !known == 0,
         !within || held(after) & !open == 0,

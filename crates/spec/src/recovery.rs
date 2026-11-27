@@ -175,9 +175,26 @@ mod proofs {
         same && works(net, m, a)
     }
 
-    fn plain_net() -> Net {
-        let net: Net = kani::any();
+    /// Symmetry reduction: `Net` is invariant under swapping members `A <-> B`
+    /// and permuting LAN indices `1..=LANS`, so WLOG `m = A`, `lan[A] <= 1`,
+    /// and `lan[B] <= lan[A] + 1` (leaving `routers[2]` always empty, and
+    /// `routers[1]` empty whenever `lan[B] != 2`, under `net_ok`).
+    fn symmetric_net() -> Net {
+        let mut net: Net = kani::any();
+        kani::assume(net.lan[A] <= 1 && net.lan[B] <= net.lan[A] + 1);
+        net.routers[2] = crate::net::Router::new(kani::any());
+        if net.lan[B] != 2 {
+            net.routers[1] = crate::net::Router::new(kani::any());
+        }
+        if net.lan[A] == 0 && net.lan[B] == 0 {
+            net.routers[0] = crate::net::Router::new(kani::any());
+        }
         kani::assume(net_ok(&net));
+        net
+    }
+
+    fn plain_net() -> Net {
+        let net = symmetric_net();
         kani::assume(!net.deaf[A] && !net.deaf[B] && !net.crossed[A] && !net.crossed[B]);
         net
     }
@@ -197,7 +214,7 @@ mod proofs {
     #[kani::unwind(8)]
     fn proven_works() {
         let mut net = plain_net();
-        let m = member_index();
+        let m = A;
         let a = any_addr();
         let Some(x) = net.egress(m, a) else { return };
         kani::assume(net.ingress(x, a) == Some(crate::net::Reach::Member(other(m))));
@@ -207,6 +224,7 @@ mod proofs {
         kani::assume(back == a);
         kani::assume(net.ingress(a, x) == Some(crate::net::Reach::Member(m)));
         assert!(works(&net, m, a), "works");
+        kani::cover!(true, "a probe reply");
     }
 
     /// A peer packet from `s` arriving at `m`'s egress source for `s` implies `works`.
@@ -214,7 +232,7 @@ mod proofs {
     #[kani::unwind(8)]
     fn heard_works() {
         let mut net = plain_net();
-        let m = member_index();
+        let m = A;
         let x = any_addr();
         let Some(s) = net.egress(other(m), x) else {
             return;
@@ -223,6 +241,7 @@ mod proofs {
         let mut n = net;
         kani::assume(n.egress(m, s) == Some(x));
         assert!(works(&net, m, s), "works");
+        kani::cover!(true, "a heard packet");
     }
 
     /// Proves [`Net::reach_sets`] agrees with [`Net::reaches`] and [`Net::works`]
@@ -230,13 +249,13 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(8)]
     fn reach_sets() {
-        let net: Net = kani::any();
-        kani::assume(net_ok(&net));
-        let m = member_index();
+        let net = symmetric_net();
+        let m = A;
         let a = any_addr();
         let (r, w) = net.reach_sets(m);
         assert!(net.reaches(m, a) == (r & bit(a) != 0), "reaches");
         assert!(net.works(m, a) == (w & bit(a) != 0), "works");
+        kani::cover!(true, "a net");
     }
 
     /// An established working path remains established after any additional send.
@@ -244,13 +263,14 @@ mod proofs {
     #[kani::unwind(8)]
     fn established_stays() {
         let mut net = plain_net();
-        let m = member_index();
+        let m = A;
         let a = any_addr();
         kani::assume(established(&net, m, a));
         let i = member_index();
         let d = any_addr();
         let _ = net.egress(i, d);
         assert!(established(&net, m, a), "still established");
+        kani::cover!(true, "an established path");
     }
 
     /// Without multi-homing, loose NAT, deafness, or crossed routes, one-way
@@ -259,7 +279,7 @@ mod proofs {
     #[kani::unwind(8)]
     fn delivered_works() {
         let mut net = plain_net();
-        let m = member_index();
+        let m = A;
         let peer = other(m);
         kani::assume(!net.multi[peer]);
         kani::assume(
@@ -269,6 +289,7 @@ mod proofs {
         let Some(x) = net.egress(m, a) else { return };
         kani::assume(net.ingress(x, a) == Some(crate::net::Reach::Member(other(m))));
         assert!(works(&net, m, a), "works");
+        kani::cover!(true, "a delivery");
     }
 }
 

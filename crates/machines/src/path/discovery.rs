@@ -242,15 +242,15 @@ impl<T: Types> PeerPath<T> {
         keep: impl Fn(T::Addr) -> bool,
     ) -> Option<(Key, T::Addr)> {
         let mut best: Option<(Key, T::Addr)> = None;
-        for (a, t) in self.discovery.paths.proofs() {
+        self.discovery.paths.for_each_proof(|a, t| {
             if !keep(a) || !Self::fresh(c, a, t) {
-                continue;
+                return;
             }
             let k = self.key_of(Remote::Direct(a), v).expect("key");
             if best.is_none_or(|(bk, _)| k > bk) {
                 best = Some((k, a));
             }
-        }
+        });
         best
     }
 
@@ -424,11 +424,11 @@ impl<T: Types> PeerPath<T> {
                 ch.after_move = false;
             }
             let targets = self.capped(self.reachable(v), v);
-            for a in targets.iter() {
+            targets.for_each(|a| {
                 if !challenged || self.route.remote != Remote::Direct(a) {
                     self.probe(c, a, v, rng, out);
                 }
-            }
+            });
         }
         self.punch(PunchReason::NetworkChange, v, out);
         self.discovery.round_at = Some(c.now(Timer::Round));
@@ -452,19 +452,19 @@ impl<T: Types> PeerPath<T> {
         let current = self.key(v);
         let mut out = T::Set::default();
         let reachable = self.reachable(v);
-        for a in reachable.iter() {
+        reachable.for_each(|a| {
             let allowed = v.allowed(a) || v.mutant(Mutant::ProbeDenied);
             if !allowed || !v.usable(a) || self.probing(a) {
-                continue;
+                return;
             }
             // Bypass backoff when we have no path at all.
             if self.route.remote != Remote::None && self.backed_off(c, a) {
-                continue;
+                return;
             }
             if !self.proven(c, a) && self.key_of(Remote::Direct(a), v) > current {
                 out.insert(a);
             }
-        }
+        });
         self.capped(out, v)
     }
 
@@ -516,12 +516,13 @@ impl<T: Types> PeerPath<T> {
             });
         }
         // Public candidates may sit behind the peer's NAT and need a punch to open.
-        let public = targets
-            .iter()
-            .any(|a| v.class(a) == Class::Public && self.route.remote != Remote::Direct(a));
-        for a in targets.iter() {
+        let mut public = false;
+        targets.for_each(|a| {
+            if v.class(a) == Class::Public && self.route.remote != Remote::Direct(a) {
+                public = true;
+            }
             self.probe(c, a, v, rng, out);
-        }
+        });
         if public {
             self.punch(PunchReason::Promotion, v, out);
         }
@@ -536,9 +537,9 @@ impl<T: Types> PeerPath<T> {
         let spacing = self.spacing();
         let moved = self.discovery.moved;
         let probing = self.discovery.probes.out();
-        for a in probing.iter() {
+        probing.for_each(|a| {
             if !self.probe_due(c, a) {
-                continue;
+                return;
             }
             if self.discovery.probes.tries(a) >= PROBE_TRIES {
                 // Drop reflexive status on failure so spoofed source probes do
@@ -549,14 +550,14 @@ impl<T: Types> PeerPath<T> {
                 let at = c.after(Timer::Retry(a), backoff(f, rng));
                 paths.back_off(a, at);
                 self.discovery.probes.drop(a);
-                continue;
+                return;
             }
             let (tag, token) = rng.token(a, false);
             let sent = c.now(Timer::Sent(a));
             let next = c.after(Timer::Probe(a), spacing);
             self.discovery.probes.again(a, tag, sent, next, moved);
             out.push(Action::Probe { to: a, token });
-        }
+        });
     }
 
     pub(super) fn on_traffic_check(
@@ -594,11 +595,11 @@ impl<T: Types> PeerPath<T> {
         c.take(Limit::Punches, &mut self.limits);
         self.discovery.peer = cands;
         let named = cands.set();
-        for a in named.iter() {
+        named.for_each(|a| {
             if v.allowed(a) && !self.probing(a) {
                 self.probe(c, a, v, rng, out);
             }
-        }
+        });
     }
 
     /// Bounds the path table against spoofed probes and rotating candidates.

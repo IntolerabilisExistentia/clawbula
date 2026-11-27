@@ -18,47 +18,82 @@ type PeerPath = super::PeerPath<Proof>;
 type Event = super::Event<Proof>;
 type Actions = super::Actions<Proof>;
 
-/// Fixed public-IPv4 peer world parameterized only by leadership role.
+/// Symbolic peer world over [`arbitrary::ADDRS`] covering hub/member, relay,
+/// mixed address classes/v6/allow/usable flags, candidates, and peer timers.
 struct World {
+    hub: bool,
     leads: bool,
+    relay: bool,
+    class: [Class; 2],
+    v6: [bool; 2],
+    usable: [bool; 2],
+    allowed: [bool; 2],
+    candidates: Addrs<Addr>,
+    dead_since: Option<Instant>,
+    last_peer_data: Option<Instant>,
+    last_tx: Option<Instant>,
+    last_rx: Option<Instant>,
+}
+
+impl World {
+    fn any() -> World {
+        World {
+            hub: kani::any(),
+            leads: kani::any(),
+            relay: kani::any(),
+            class: [arbitrary::class(), arbitrary::class()],
+            v6: [kani::any(), kani::any()],
+            usable: [kani::any(), kani::any()],
+            allowed: [kani::any(), kani::any()],
+            candidates: arbitrary::subset(),
+            dead_since: arbitrary::maybe(arbitrary::time),
+            last_peer_data: arbitrary::maybe(arbitrary::time),
+            last_tx: arbitrary::maybe(arbitrary::time),
+            last_rx: arbitrary::maybe(arbitrary::time),
+        }
+    }
+
+    fn slot(a: Addr) -> usize {
+        usize::from(a != arbitrary::ADDRS[0])
+    }
 }
 
 impl View<Proof> for World {
     fn hub(&self) -> bool {
-        false
+        self.hub
     }
     fn leads(&self) -> bool {
         self.leads
     }
-    fn class(&self, _a: Addr) -> Class {
-        Class::Public
+    fn class(&self, a: Addr) -> Class {
+        self.class[Self::slot(a)]
     }
-    fn v6(&self, _a: Addr) -> bool {
-        false
+    fn v6(&self, a: Addr) -> bool {
+        self.v6[Self::slot(a)]
     }
-    fn usable(&self, _a: Addr) -> bool {
-        true
+    fn usable(&self, a: Addr) -> bool {
+        self.usable[Self::slot(a)]
     }
     fn candidates(&self) -> Addrs<Addr> {
-        Addrs::default()
+        self.candidates.clone()
     }
-    fn allowed(&self, _a: Addr) -> bool {
-        true
+    fn allowed(&self, a: Addr) -> bool {
+        self.allowed[Self::slot(a)]
     }
     fn relay(&self) -> bool {
-        false
+        self.relay
     }
     fn dead_since(&self) -> Option<Instant> {
-        None
+        self.dead_since
     }
     fn last_peer_data(&self) -> Option<Instant> {
-        None
+        self.last_peer_data
     }
     fn last_tx(&self) -> Option<Instant> {
-        None
+        self.last_tx
     }
     fn last_rx(&self) -> Option<Instant> {
-        None
+        self.last_rx
     }
     fn mutant(&self, _m: Mutant) -> bool {
         false
@@ -138,9 +173,9 @@ step_proof! {
     /// Verifies that any packet rejected by `Gates::rx_needed` leaves `gates()`
     /// unchanged and emits no actions.
     fn gates_keep_nothing() {
-        let v = World { leads: kani::any() };
+        let v = World::any();
         let mut m = PeerPath::any_small();
-        let from = Some(arbitrary::one_of());
+        let from = arbitrary::maybe(arbitrary::one_of);
         let clock = arbitrary::clock();
         let before = m.gates();
         kani::assume(!before.rx_needed(from, true, clock));
@@ -157,10 +192,10 @@ step_proof! {
 
 step_proof! {
     fn invariants_after_rx() {
-        let v = World { leads: kani::any() };
+        let v = World::any();
         let mut m = PeerPath::any_small();
         kani::assume(m.broken_invariant().is_none());
-        let from = Some(arbitrary::one_of());
+        let from = arbitrary::maybe(arbitrary::one_of);
         let ev = Event::Rx {
             from,
             clock: arbitrary::clock(),
@@ -175,7 +210,7 @@ step_proof! {
 
 /// Checks that `step` preserves `broken_invariant().is_none()` from any valid state.
 fn invariants_kept(step: impl FnOnce(&mut PeerPath, &mut Now, &World, &mut Actions)) {
-    let v = World { leads: kani::any() };
+    let v = World::any();
     let mut m = PeerPath::any_small();
     kani::assume(m.broken_invariant().is_none());
     let mut out = Actions::new();
@@ -187,7 +222,7 @@ fn invariants_kept(step: impl FnOnce(&mut PeerPath, &mut Now, &World, &mut Actio
 
 /// Checks that `step` leaves all invariant-relevant fields (`Concern`) unchanged.
 fn concern_kept(step: impl FnOnce(&mut PeerPath, &mut Now, &World, &mut Actions)) {
-    let v = World { leads: kani::any() };
+    let v = World::any();
     let mut m = PeerPath::any_small();
     let before = m.concern();
     let mut out = Actions::new();

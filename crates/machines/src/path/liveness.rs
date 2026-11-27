@@ -30,6 +30,7 @@ pub const DEATH: (Duration, Duration) = (Duration::from_secs(3), Duration::from_
 const _: () = assert!(SUSPECT.1.as_millis() < KEEPALIVE_EARLIEST.as_millis());
 const _: () = assert!(PROBE_TRIES as u128 * SPACING.1.as_millis() < KEEPALIVE_EARLIEST.as_millis());
 const _: () = assert!(SUSPECT.1.as_millis() + DEATH.1.as_millis() < DEAD_PEER_TIMEOUT.as_millis());
+const _: () = assert!(DEATH.1.as_millis() < QUIET.as_millis());
 
 /// Active liveness challenge for the current direct remote.
 /// Only the latest attempt's token is retained.
@@ -247,11 +248,11 @@ impl<T: Types> PeerPath<T> {
         out: &mut impl Out<Action<T>>,
     ) {
         let targets = self.capped(self.reachable(v), v);
-        for a in targets.iter() {
+        targets.for_each(|a| {
             if self.route.remote != Remote::Direct(a) && !self.probing(a) {
                 self.probe(c, a, v, rng, out);
             }
-        }
+        });
         self.punch(PunchReason::Recovery, v, out);
     }
 }

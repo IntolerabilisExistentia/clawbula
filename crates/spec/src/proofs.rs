@@ -30,11 +30,6 @@ use crate::tunnel::Held;
 use crate::{Inner, Input, Level, Out, Outbox, Set, Via, bit};
 use clawbula_machines::node::Packet;
 
-/// Bounds a bitset to at most 3 addresses (own primary, secondary, reflexive).
-pub(crate) fn small(s: Set) -> bool {
-    s.count_ones() <= 3
-}
-
 fn addr() -> Addr {
     let a: Addr = kani::any();
     kani::assume(a < 32);
@@ -51,7 +46,6 @@ pub(crate) fn input(k: u8) -> Input {
     let stamp: u8 = kani::any();
     kani::assume(sess < 32 && stamp < 32);
     let cands: Set = kani::any();
-    kani::assume(small(cands));
     let echo = kani::any();
     let ack = kani::any();
     let n = kani::any();
@@ -116,10 +110,6 @@ pub(crate) fn input(k: u8) -> Input {
     }
 }
 
-fn bounded(x: &Member) -> bool {
-    kept(x) && x.path.is_none_or(|p| p.small())
-}
-
 /// Structural bounds preserved by every step and assumed on stub outputs.
 pub(crate) fn kept(x: &Member) -> bool {
     x.deny & bit(NO_ADDR) == 0
@@ -142,7 +132,7 @@ pub(crate) fn place() -> (Ctx, Clock, u8) {
 
 pub(crate) fn safe_member() -> Member {
     let x: Member = kani::any();
-    kani::assume(bounded(&x) && x.safe());
+    kani::assume(kept(&x) && x.safe());
     x
 }
 
@@ -383,9 +373,10 @@ fn tunnel_contract(k: u8) {
     let (mut t, f, mut c) = any_tunnel();
     let before = t;
     let ev = tunnel_event(k, &before);
-    let mut out = crate::tunnel::Actions::default();
-    crate::tunnel::handle(&mut t, ev, &f, &mut c, &mut out);
-    assert!(crate::tunnel::contract(&before, ev, &t, &out), "contract");
+    let v = crate::tunnel::View::new(&f, &c);
+    let mut sent = crate::tunnel::Sent::default();
+    t.handle(&mut c, ev, &v, &mut crate::tunnel::Fixed, &mut sent);
+    assert!(crate::tunnel::contract(&before, ev, &t, sent), "contract");
     assert!(t.ids_small(), "invariants");
     kani::cover!(true, "an event");
 }
@@ -482,24 +473,15 @@ tunnel_contract! {
     10 => tunnel_tick;
 }
 
-/// Verifies [`crate::path::contract`] and `kept` for path event `k`, optionally
-/// restricted to a case split `case` for solver tractability.
-fn path_contract(
-    k: u8,
-    case: impl Fn(&crate::path::Path, &crate::path::View, &crate::path::Now) -> bool,
-) {
-    use crate::path::{Event, Path, View};
+/// Verifies [`crate::path::contract`] and `kept` for path event `k`.
+fn path_contract(k: u8) {
+    use crate::path::{Event, Path, Probed, Tokens, View};
     let mut p: Path = kani::any();
-    kani::assume(p.small());
+    kani::assume(p.kept());
     let v: View = kani::any();
-    let sets = [v.onlink, v.private, v.v6, v.allowed, v.usable, v.known];
-    kani::assume(sets.iter().all(|&s| small(s)) && v.mutant.is_none());
+    kani::assume(v.mutant.is_none());
     let from = || if kani::any() { Some(addr()) } else { None };
-    let cands = || {
-        let c: Set = kani::any();
-        kani::assume(small(c));
-        c
-    };
+    let cands = || kani::any::<Set>();
     let token = || Token {
         to: addr(),
         challenge: kani::any(),
@@ -535,10 +517,10 @@ fn path_contract(
     kani::assume(v.allowed & !open == 0);
     let before = p;
     let mut now: crate::path::Now = kani::any();
-    kani::assume(timely(&p, &now) && case(&p, &v, &now));
-    let mut out = crate::path::Actions::default();
-    crate::path::handle(&mut p, ev, &v, &mut now, &mut out);
-    let c = crate::path::contract(&before, ev, &v, open, &p, &out);
+    kani::assume(timely(&p, &now));
+    let mut probed = Probed::default();
+    p.handle(&mut now, ev, &v, &mut Tokens, &mut probed);
+    let c = crate::path::contract(&before, ev, &v, open, &p, probed);
     assert!(c[0], "known remotes");
     assert!(c[1], "the allow list");
     assert!(c[2], "probes allowed");
@@ -547,25 +529,14 @@ fn path_contract(
     kani::cover!(true, "an event");
 }
 
-fn all(_: &crate::path::Path, _: &crate::path::View, _: &crate::path::Now) -> bool {
-    true
-}
-
-/// Number of probeable addresses (`reachable`) used to partition large proofs.
-fn reach(p: &crate::path::Path, v: &crate::path::View) -> u32 {
-    p.reachable(v).count_ones()
-}
-
 macro_rules! path_contract {
-    ($($k:literal => $name:ident $(: $case:expr)?;)*) => {$(
+    ($($k:literal => $name:ident;)*) => {$(
         #[kani::proof]
-        #[kani::unwind(17)]
+        #[kani::unwind(33)]
         fn $name() {
-            path_contract($k, path_contract!(@case $($case)?));
+            path_contract($k);
         }
     )*};
-    (@case) => { all };
-    (@case $case:expr) => { $case };
 }
 
 path_contract! {
@@ -574,20 +545,7 @@ path_contract! {
     2 => path_reply;
     3 => path_handshake;
     4 => path_punch_request;
-    // Partition NetworkChange by hub flag and reachable count (max 11 under `Kept::small`:
-    // 3 known + 3 peer candidates + 3 reflexive + 2 remembered).
-    5 => path_network_change_hub: |_, v, _| v.hub;
-    5 => path_network_change_reach1: |p, v, _| !v.hub && reach(p, v) <= 1;
-    5 => path_network_change_reach2: |p, v, _| !v.hub && reach(p, v) == 2;
-    5 => path_network_change_reach3: |p, v, _| !v.hub && reach(p, v) == 3;
-    5 => path_network_change_reach4: |p, v, _| !v.hub && reach(p, v) == 4;
-    5 => path_network_change_reach5: |p, v, _| !v.hub && reach(p, v) == 5;
-    5 => path_network_change_reach6: |p, v, _| !v.hub && reach(p, v) == 6;
-    5 => path_network_change_reach7: |p, v, _| !v.hub && reach(p, v) == 7;
-    5 => path_network_change_reach8: |p, v, _| !v.hub && reach(p, v) == 8;
-    5 => path_network_change_reach9: |p, v, _| !v.hub && reach(p, v) == 9;
-    5 => path_network_change_reach10: |p, v, _| !v.hub && reach(p, v) == 10;
-    5 => path_network_change_reach11: |p, v, _| !v.hub && reach(p, v) == 11;
+    5 => path_network_change;
     6 => path_own_candidates;
     7 => path_idle_resume;
     8 => path_traffic_check;
@@ -604,24 +562,20 @@ pub(crate) fn timely(p: &crate::path::Path, now: &crate::path::Now) -> bool {
 }
 
 /// Verifies [`crate::path::contract`] and `kept` for one tick sub-step (`Part`).
-fn path_part_contract(
-    part: crate::path::Part<crate::net::Addr>,
-    case: impl Fn(&crate::path::Path, &crate::path::View, &crate::path::Now) -> bool,
-) {
-    use crate::path::{Event, Path, View};
+fn path_part_contract(part: crate::path::Part<crate::net::Addr>) {
+    use crate::path::{Event, Path, Probed, Tokens, View};
     let mut p: Path = kani::any();
-    kani::assume(p.small());
+    kani::assume(p.kept());
     let v: View = kani::any();
-    let sets = [v.onlink, v.private, v.v6, v.allowed, v.usable, v.known];
-    kani::assume(sets.iter().all(|&s| small(s)) && v.mutant.is_none());
+    kani::assume(v.mutant.is_none());
     let open: Set = kani::any();
     kani::assume(v.allowed & !open == 0);
     let before = p;
     let mut now: crate::path::Now = kani::any();
-    kani::assume(timely(&p, &now) && case(&p, &v, &now));
-    let mut out = crate::path::Actions::default();
-    crate::path::part(&mut p, part, &v, &mut now, &mut out);
-    let c = crate::path::contract(&before, Event::Tick, &v, open, &p, &out);
+    kani::assume(timely(&p, &now));
+    let mut probed = Probed::default();
+    p.part(&mut now, part, &v, &mut Tokens, &mut probed);
+    let c = crate::path::contract(&before, Event::Tick, &v, open, &p, probed);
     assert!(c[0], "known remotes");
     assert!(c[1], "the allow list");
     assert!(c[2], "probes allowed");
@@ -631,70 +585,20 @@ fn path_part_contract(
 }
 
 macro_rules! path_part_contract {
-    ($($name:ident => $part:expr $(, $case:expr)?;)*) => {$(
+    ($($name:ident => $part:expr;)*) => {$(
         #[kani::proof]
-        #[kani::unwind(17)]
+        #[kani::unwind(33)]
         fn $name() {
-            path_part_contract($part, path_contract!(@case $($case)?));
+            path_part_contract($part);
         }
     )*};
 }
 
-/// Whether the active challenge is on its first try (which probes all candidates).
-fn first_try(p: &crate::path::Path) -> bool {
-    p.challenge().is_some_and(|c| c.tries == 1)
-}
-
 path_part_contract! {
-    // Partition Round by `round_due` and reachable count.
-    path_tick_round_idle3 => crate::path::Part::Round,
-        |p, v, now| !now.round_due && reach(p, v) <= 3;
-    path_tick_round_idle7 => crate::path::Part::Round,
-        |p, v, now| !now.round_due && (4..=7).contains(&reach(p, v));
-    path_tick_round_idle8 => crate::path::Part::Round,
-        |p, v, now| !now.round_due && reach(p, v) >= 8;
-    path_tick_round_reach3 => crate::path::Part::Round,
-        |p, v, now| now.round_due && reach(p, v) <= 3;
-    path_tick_round_reach4 => crate::path::Part::Round,
-        |p, v, now| now.round_due && reach(p, v) == 4;
-    path_tick_round_reach7 => crate::path::Part::Round,
-        |p, v, now| now.round_due && (5..=7).contains(&reach(p, v));
-    path_tick_round_reach8 => crate::path::Part::Round,
-        |p, v, now| now.round_due && reach(p, v) >= 8;
+    path_tick_use => crate::path::Part::Use;
+    path_tick_round => crate::path::Part::Round;
     path_tick_probe_timers => crate::path::Part::ProbeTimers;
-    // Partition ChallengeTimers by deadline, try number, and reachable count (max 11).
-    path_tick_challenge_timers_deadline => crate::path::Part::ChallengeTimers,
-        |_, _, now| now.deadline;
-    path_tick_challenge_timers_first1 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) <= 1;
-    path_tick_challenge_timers_first2 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 2;
-    path_tick_challenge_timers_first3 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 3;
-    path_tick_challenge_timers_first4 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 4;
-    path_tick_challenge_timers_first5 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 5;
-    path_tick_challenge_timers_first6 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 6;
-    path_tick_challenge_timers_first7 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 7;
-    path_tick_challenge_timers_first8 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 8;
-    path_tick_challenge_timers_first9 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 9;
-    path_tick_challenge_timers_first10 => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 10;
-    path_tick_challenge_timers_first11_due => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 11 && now.challenge_due
-            && p.probes().probing == 0;
-    path_tick_challenge_timers_first11_probing => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 11 && now.challenge_due
-            && p.probes().probing != 0;
-    path_tick_challenge_timers_first11_idle => crate::path::Part::ChallengeTimers,
-        |p, v, now| !now.deadline && first_try(p) && reach(p, v) == 11 && !now.challenge_due;
-    path_tick_challenge_timers_later => crate::path::Part::ChallengeTimers,
-        |p, _, now| !now.deadline && !first_try(p);
+    path_tick_challenge_timers => crate::path::Part::ChallengeTimers;
     path_tick_check => crate::path::Part::Check;
 }
 
