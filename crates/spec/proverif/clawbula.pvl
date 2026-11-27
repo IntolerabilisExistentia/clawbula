@@ -1,0 +1,419 @@
+(* Symbolic model of the Clawbula handshake and certificate exchange.
+
+   Protocol behavior modeled from the implementation:
+   - crypto/noise.rs: Noise_IKpsk0_25519_AESGCM_SHA256 with an empty
+     prologue. h and ck start from the protocol name; the pre-message
+     hashes the responder's static key; psk0 applies MixKeyAndHash(psk)
+     before message 1; `e` applies MixHash(e) and MixKey(e) (the psk
+     rule); message 1 is e, es, enc(s), ss, enc(payload); message 2 is
+     e, ee, se, enc(payload); Split produces the two transport keys.
+   - Ephemeral public keys are masked on the wire under a key derived
+     from the network key (EphemeralMask); Noise operates on the
+     unmasked key.
+   - Message 1 ends with mac1 = HMAC(kdf(network key, "msg1 mac"),
+     responder static key || masked body). The transcript does not hash
+     mac1.
+   - Message 2 begins with the initiator's index in the clear (not
+     hashed).
+   - handshake/machine.rs: payload 1 is (index, stamp, role, certificate
+     without key, candidates); payload 2 is (index, role, certificate
+     without key, candidates).
+   - cert/: a certificate is the CA's signature over (address, static
+     key). The handshake carries it without the key, and the receiver
+     recombines it with the Noise static key before verifying the
+     signature (handshake_mgr.rs verify_peer), binding that key.
+   - node/handshake_mgr.rs (responder): verifies mac1, Noise, stamp
+     (replay.rs judge), certificate, and own address, then accepts the
+     stamp and sends message 2. A duplicate of an answered message 1
+     whose session is still awaiting its first packet receives the same
+     message 2 again (Message1::Again).
+   - Initiator: locates message 2 by index, runs Noise, recombines the
+     certificate with the static key targeted by message 1, checks that
+     it names the requested address, and sends the first packet.
+   - handshake/cert_request.rs: request is (random, HMAC(kdf(network key,
+     "cert request"), random || target address || clock period)),
+     answered by the target node in its current and adjacent clock
+     periods. Reply is (id, salt, AEAD(key(salt), ad = id || salt, full
+     certificate)), where id and key are derived via HMAC from the
+     network key ("cert reply"). The requester verifies the certificate
+     and checks that it names the requested address (handshake_mgr.rs
+     offered_cert).
+
+   Modeling abstractions (only certified attacker keys restrict attacker
+   capabilities; all other abstractions are sound over-approximations):
+   - Perfect cryptographic primitives: X25519 as DH with a single
+     commutativity equation (no small-subgroup or low-order keys),
+     HMAC/HKDF as distinct free functions per output and info string,
+     AES-GCM as authenticated encryption requiring its key, Ed25519 as a
+     signature that hides the signed message, and EphemeralMask as
+     encryption of `e` under the mask key. The mask sample is omitted
+     because it is transmitted alongside it on the wire.
+   - The transcript hash h is omitted from AEAD associated data to keep
+     terms small enough to saturate. Decryption accepts a superset of
+     what the implementation accepts, so any attack on the code is also
+     an attack here. All security-relevant bindings in h are already
+     present in the derived keys (DH outputs and psk) or AEAD plaintexts.
+   - The chaining key is never sent, so each derived key is modeled as a
+     single function of all prior inputs in MixKey order (kdf1, kdf2,
+     kdf3, split).
+   - Nonces are omitted: each handshake key encrypts once, and each
+     transport key is used for one first packet in each direction.
+   - Header protection keys, padding, lengths, rate limits, transport
+     receiver indices, and timers are omitted.
+   - Single network key, single uncompromised CA, no expiry or
+     blocklist, and one address per certificate. Keys certified by the
+     CA for the attacker are restricted to dh(g, x) for attacker-chosen
+     x or an honest member's public key (allowing arbitrary group
+     elements caused saturation to diverge), so low-order keys are not
+     covered.
+   - Isolation, the lighthouse impostor check, and the crossing rule
+     only suppress responses and are omitted (more responses yield a
+     stronger attacker).
+   - Timestamps are modeled as fresh values per message 1, with each
+     responder accepting each (initiator key, stamp) at most once per
+     boot via a restriction. The implementation's strictly-monotonic
+     check rejects more messages, so this is weaker than the code. The
+     clock window is omitted (all stamps are treated as in-window, the
+     worst case for restart replay).
+   - A responder boot is identified by `gen`; restarting creates a new
+     `gen` with an empty replay table.
+   - Relaying lighthouses forward raw bytes without modeling their own
+     tunnel, so relayed traffic is ordinary Dolev-Yao network traffic
+     and a malicious lighthouse is equivalent to a malicious member.
+   - Every member answers any certificate request with a valid MAC
+     (stronger than the code, which restricts answers to lighthouses,
+     public listeners, or requests arriving via a member's hub). The
+     clock period in the MAC is omitted (all requests are treated as
+     in-period).
+   - Responder `again` and `data` branches are disabled in queries that
+     do not need them; they emit nothing useful to the attacker.
+   - Typed terms (ignoreTypes = false) are used for termination;
+     ill-typed attacker messages would be rejected by parsing in the
+     implementation.
+   - Responder fresh names are created before its input for termination
+     (creating them after causes unbounded name nesting). This does not
+     change the protocol semantics, though ProVerif shares one name
+     across message-1 inputs in its abstraction, which can only
+     introduce false attacks. Initiator fresh names are created after
+     its input.
+   - Candidate addresses are modeled per (sender, peer); see `cands`.
+*)
+
+set ignoreTypes = false.
+
+type G.
+type exponent.
+type key.
+type addr.
+type stamp.
+type sskey.
+type spkey.
+
+free c: channel.
+
+(* The network key and the CA's signing key. *)
+free psk: bitstring [private].
+free cask: sskey [private].
+
+const g: G [data].
+fun dh(G, exponent): G.
+equation forall x: exponent, y: exponent; dh(dh(g, x), y) = dh(dh(g, y), x).
+fun Gb(G): bitstring [typeConverter].
+
+const empty: bitstring.
+
+(* Derived handshake keys as functions of all inputs mixed into the
+   chaining key in MixKey order (psk, e, then DH outputs):
+   kdf1 after es (encrypts s), kdf2 after ss (payload 1), kdf3 after se
+   (payload 2), and Split on the final chaining key. *)
+fun kdf1(bitstring, G, G): key.
+fun kdf2(bitstring, G, G, G): key.
+fun kdf3(bitstring, G, G, G, G, G, G): key.
+fun split_i2r(bitstring, G, G, G, G, G, G): key.
+fun split_r2i(bitstring, G, G, G, G, G, G): key.
+
+(* Subkeys derived from the network key, one function per info string. *)
+fun mask1_key(bitstring): key.
+fun mask2_key(bitstring): key.
+fun mac1_key(bitstring): key.
+fun req_key(bitstring): key.
+fun reply_id(bitstring, bitstring): bitstring.  (* (psk, request) *)
+fun reply_key(bitstring, bitstring): key.       (* (psk, salt) *)
+
+fun mac(key, bitstring): bitstring.
+
+(* Candidate addresses sent by a member to a peer with static key rs.
+   In the implementation the same candidates are shared with all peers,
+   so a peer learns them by design; to test secrecy against third
+   parties (such as relaying lighthouses or other members), they are
+   modeled per (sender, peer). *)
+fun cands(addr, G): bitstring [private].
+(* Responder payload data, also per peer so fresh names before the
+   responder's input are not shared across sessions with the attacker. *)
+fun rdata(addr, G): bitstring [private].
+
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, p: bitstring; adec(k, ad, aead(k, ad, p)) = p.
+fun aeadG(key, bitstring, G): bitstring.
+reduc forall k: key, ad: bitstring, p: G; adecG(k, ad, aeadG(k, ad, p)) = p.
+
+(* Ephemeral key mask (wire sample omitted because it is sent in the clear). *)
+fun mask(key, G): bitstring.
+reduc forall k: key, e: G; unmask(k, mask(k, e)) = e.
+
+fun spk(sskey): spkey.
+fun sign(sskey, bitstring): bitstring.
+reduc forall k: sskey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+letfun mac1(rs: G, body: bitstring) = mac(mac1_key(psk), (Gb(rs), body)).
+
+(* Ephemeral key masking and mac1 framing. With wire = true, full wire
+   framing is used. With wire = false (for a member attacker that knows
+   psk), both are omitted to reduce saturation size without weakening
+   the attacker, since it can compute them itself. *)
+fun plainG(G): bitstring [data].
+letfun frame_e(wire: bool, k: key, e: G) = if wire then mask(k, e) else plainG(e).
+letfun unframe_e(wire: bool, k: key, x: bitstring) =
+  if wire then unmask(k, x) else let plainG(e) = x in e.
+letfun mac1_of(wire: bool, rs: G, body: bitstring) = if wire then mac1(rs, body) else empty.
+
+(* Handshake and transport events. *)
+event InitSent(addr, addr, G, G, G, stamp, bitstring, bitstring).
+event RespAccept(addr, addr, G, G, G, stamp, bitstring, bitstring).
+(* Per-boot events for the stamp replay restriction and replay queries. *)
+event Accept(bitstring, G, stamp, bitstring).
+event AcceptE(bitstring, addr, addr, G).
+event RespSent(addr, addr, G, G, G, G, bitstring, bitstring).
+event Resent(addr, G).
+event InitDone(addr, addr, G, G, G, G, bitstring, bitstring).
+event RespConfirm(addr, addr, G, G, G, G).
+(* Session keys (i2r) for secrecy queries. Keeping keys out of the main
+   handshake events reduces saturation size; sessions are instead
+   identified by their static and ephemeral keys. *)
+event InitKey(addr, addr, key).
+event RespKey(addr, addr, key).
+event Data(addr, addr, bitstring).
+event CASigned(addr, G).
+event ReqSent(addr, addr, bitstring).
+event AnswerReq(addr, bitstring).
+event CertLearned(addr, addr, G, bitstring).
+(* Comp: honest member's static key leaked. Bad: attacker-owned address
+   certified by the CA. *)
+event Comp(addr).
+event Bad(addr).
+
+(* The per-boot stamp uniqueness restriction on Accept is declared only
+   in files testing replay; omitting it elsewhere only adds traces and
+   avoids carrying Accept in every responder clause. *)
+
+let InitiatorCore(wire: bool, a: addr, s: exponent, siga: bitstring, ei: exponent, t: stamp, idx: bitstring,
+                  d: bitstring, b: addr, rs: G, sigb: bitstring, role: bitstring) =
+  let capk = spk(cask) in
+  if verify(capk, (b, rs), sigb) = true then
+  if b <> a then
+  let Si = dh(g, s) in
+  let Ei = dh(g, ei) in
+  let cand = cands(a, rs) in
+  let k1 = kdf1(psk, Ei, dh(rs, ei)) in
+  let cs = aeadG(k1, empty, Si) in
+  let k2 = kdf2(psk, Ei, dh(rs, ei), dh(rs, s)) in
+  let cp = aead(k2, empty, (idx, t, role, (a, siga), cand)) in
+  let body = (frame_e(wire, mask1_key(psk), Ei), cs, cp) in
+  event InitSent(a, b, Si, rs, Ei, t, role, cand);
+  out(c, (body, mac1_of(wire, rs, body)));
+  in(c, (=idx, me2: bitstring, cp2: bitstring));
+  let Er = unframe_e(wire, mask2_key(psk), me2) in
+  let k3 = kdf3(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
+  let (ridx: bitstring, role2: bitstring, (b2: addr, sigb2: bitstring), cand2: bitstring) = adec(k3, empty, cp2) in
+  if verify(capk, (b2, rs), sigb2) = true then
+  if b2 = b then
+  let ki = split_i2r(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
+  let kr = split_r2i(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
+  event InitDone(a, b, Si, rs, Ei, Er, role2, cand2);
+  event InitKey(a, b, ki);
+  event Data(a, b, d);
+  out(c, (ridx, aead(ki, empty, d))).
+
+(* Initiator targeting a certificate chosen by the attacker. *)
+let Initiator(wire: bool, a: addr, s: exponent, siga: bitstring) =
+  in(c, (b: addr, rs: G, sigb: bitstring, role: bitstring));
+  new ei: exponent; new t: stamp; new idx: bitstring; new d: bitstring;
+  InitiatorCore(wire, a, s, siga, ei, t, idx, d, b, rs, sigb, role).
+
+(* Initiator targeting a fixed peer whose certificate is not given to the attacker. *)
+let InitiatorTo(wire: bool, a: addr, s: exponent, siga: bitstring, b: addr, rs: G, sigb: bitstring) =
+  new ei: exponent; new t: stamp; new idx: bitstring; new d: bitstring;
+  in(c, role: bitstring);
+  InitiatorCore(wire, a, s, siga, ei, t, idx, d, b, rs, sigb, role).
+
+(* Responder for member b in boot `gen`. Fresh names precede the input
+   for termination (see header comment). *)
+let Responder(wire: bool, again: bool, data: bool, gen: bitstring, b: addr, s: exponent, sigb: bitstring) =
+  new er: exponent; new ridx: bitstring; new once: bitstring;
+  let capk = spk(cask) in
+  let Sb = dh(g, s) in
+  in(c, (role2: bitstring, (body: bitstring, m: bitstring)));
+  if m = mac1_of(wire, Sb, body) then
+  let (me: bitstring, cs: bitstring, cp: bitstring) = body in
+  let Ei = unframe_e(wire, mask1_key(psk), me) in
+  let k1 = kdf1(psk, Ei, dh(Ei, s)) in
+  let Si = adecG(k1, empty, cs) in
+  let k2 = kdf2(psk, Ei, dh(Ei, s), dh(Si, s)) in
+  let (idx: bitstring, t: stamp, role: bitstring, (a: addr, siga: bitstring), cand: bitstring) = adec(k2, empty, cp) in
+  if verify(capk, (a, Si), siga) = true then
+  if a <> b then
+  event Accept(gen, Si, t, once);
+  event AcceptE(gen, b, a, Ei);
+  event RespAccept(b, a, Sb, Si, Ei, t, role, cand);
+  let Er = dh(g, er) in
+  let cand2 = cands(b, Si) in
+  let k3 = kdf3(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
+  let cp2 = aead(k3, empty, (ridx, role2, (b, sigb), cand2)) in
+  let msg2 = (idx, frame_e(wire, mask2_key(psk), Er), cp2) in
+  let ki = split_i2r(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
+  let kr = split_r2i(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
+  event RespSent(b, a, Sb, Si, Ei, Er, role2, cand2);
+  event RespKey(b, a, ki);
+  out(c, msg2);
+  (
+    (* Message1::Again: re-emit the same message 2 for duplicate message 1s
+       while awaiting confirmation. Disabled when not queried. *)
+    (if again = true then
+     ! in(c, x: bitstring); if x = (body, m) then event Resent(b, Ei); out(c, msg2))
+  |
+    (* Wait for the initiator's confirming packet before sending responder
+       data. Data transmission is enabled only when queried (sound to disable
+       otherwise because no honest process reads it and it only sends fresh
+       data under kr). *)
+    (in(c, (=ridx, p: bitstring));
+     let d = adec(ki, empty, p) in
+     event RespConfirm(b, a, Sb, Si, Ei, Er);
+     if data = true then
+     let dr = rdata(b, Si) in
+     event Data(b, a, dr);
+     out(c, (idx, aead(kr, empty, dr))))
+  ).
+
+let Requester(a: addr) =
+  new rnd: bitstring;
+  in(c, b: addr);
+  let capk = spk(cask) in
+  let req = (rnd, mac(req_key(psk), (rnd, b))) in
+  let id = reply_id(psk, req) in
+  event ReqSent(a, b, req);
+  out(c, req);
+  in(c, (=id, salt: bitstring, ct: bitstring));
+  let (b2: addr, pk: G, sig: bitstring) = adec(reply_key(psk, salt), (id, salt), ct) in
+  if verify(capk, (b2, pk), sig) = true then
+  if b2 = b then
+  event CertLearned(a, b, pk, req).
+
+let CertAnswer(b: addr, Sb: G, sigb: bitstring) =
+  new salt: bitstring;
+  in(c, (rnd: bitstring, m: bitstring));
+  if m = mac(req_key(psk), (rnd, b)) then
+  let req = (rnd, m) in
+  event AnswerReq(b, req);
+  let id = reply_id(psk, req) in
+  out(c, (id, salt, aead(reply_key(psk, salt), (id, salt), (b, Sb, sigb)))).
+
+(* Honest member whose certificate and public key are published to give
+   the attacker maximum capability in authentication models. *)
+let Member(wire: bool, again: bool, data: bool) =
+  new a: addr; new s: exponent;
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  (  (! Initiator(wire, a, s, sig))
+   | (! new gen: bitstring; ! Responder(wire, again, data, gen, a, s, sig))
+   | (event Comp(a); out(c, s))
+     (* The CA does not check proof of possession, so it can also bind
+        this member's public key to an attacker-controlled address. *)
+   | (! new m: addr; event CASigned(m, S); event Bad(m);
+        out(c, (m, sign(cask, (m, S)))))
+  ).
+
+(* Malicious member attacker: knows psk and can obtain CA certificates
+   for fresh addresses with its own DH keys or honest members' keys. *)
+let MemberWorld(again: bool, data: bool) =
+  out(c, psk);
+  out(c, spk(cask));
+  (  (! Member(false, again, data))
+   | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  ).
+
+(* Two fixed honest members A and B with the malicious member attacker.
+   Message 2 queries do not saturate within 10 minutes with unbounded
+   honest members (MemberWorld), so those queries use two fixed honest
+   members plus unbounded attacker identities. *)
+free aA, aB: addr.
+free sA, sB: exponent [private].
+
+let Fixed(wire: bool, again: bool, data: bool, comp: bool, late: bool, a: addr, s: exponent) =
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  (  (! Initiator(wire, a, s, sig))
+   | (! new gen: bitstring; ! Responder(wire, again, data, gen, a, s, sig))
+   | (if comp = true then (if late = true then phase 1; event Comp(a); out(c, s)))
+   | (! new m: addr; event CASigned(m, S); event Bad(m);
+        out(c, (m, sign(cask, (m, S)))))
+  ).
+
+(* Fixed two-honest-member world (aA, aB) plus arbitrary attacker-controlled
+   members (marked Bad). Queries check A and B in the stated roles; the reverse
+   direction holds by symmetry, and attacker peers are covered by Bad. This
+   bounded world would miss an attack that requires three distinct honest
+   members. compA/compB allow leaking A's or B's static key (queries that hold
+   trivially on compromise disable the corresponding leak); setting late defers
+   compromise to phase 1 (after handshakes) for forward secrecy. *)
+let FixedMemberWorld(again: bool, data: bool, compA: bool, compB: bool, late: bool) =
+  out(c, psk);
+  out(c, spk(cask));
+  (  Fixed(false, again, data, compA, late, aA, sA) | Fixed(false, again, data, compB, late, aB, sB)
+   | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  ).
+
+(* Honest member without compromise, for the outsider attacker model. *)
+let OutsiderMember(wire: bool, again: bool, data: bool) =
+  new a: addr; new s: exponent;
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  (  (! Initiator(wire, a, s, sig))
+   | (! new gen: bitstring; ! Responder(wire, again, data, gen, a, s, sig))
+  ).
+
+(* Outsider attacker: possesses neither the network key nor a certificate. *)
+let OutsiderWorld(again: bool, data: bool) =
+  out(c, spk(cask));
+  ! OutsiderMember(true, again, data).
+
+(* Standalone certificate request/reply worlds. Their keys and functions
+   are disjoint from the handshake, and replies carry only certificates
+   (already public in the handshake worlds), so they are verified
+   separately. *)
+let CertMember =
+  new a: addr; new s: exponent;
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  ((! CertAnswer(a, S, sig)) | (! Requester(a))).
+
+let CertOutsiderWorld =
+  out(c, spk(cask));
+  ! CertMember.
+
+let CertMemberWorld =
+  out(c, psk);
+  out(c, spk(cask));
+  (  (! CertMember)
+   | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  ).

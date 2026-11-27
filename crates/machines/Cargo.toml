@@ -1,0 +1,30 @@
+[package]
+name = "clawbula-machines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "One peer's decisions as sans-io state machines (its path and its sessions) and isolation, shared by the node, the models and the specification"
+
+[features]
+# The system clock (`Instant::now`); without it the crate is `no_std`.
+std = ["dep:libc"]
+serde = ["dep:serde"]
+# Under Kani, lists as fixed arrays (`path::List`): what the machines'
+# proofs and the specification's refinement need, and other crates' proofs
+# must not get.
+proofs = []
+# A machine's state, writable (`parts_mut`): for proofs and checkers that
+# build states; never the node.
+parts = []
+
+[dependencies]
+ipnet = { version = "2.12.2", default-features = false }
+serde = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+libc = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

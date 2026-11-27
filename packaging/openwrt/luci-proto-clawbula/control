@@ -1,0 +1,6 @@
+Package: luci-proto-clawbula
+Architecture: all
+Depends: luci-base, clawbula
+Section: luci
+License: MIT
+Description: LuCI support for clawbula: the protocol's interface settings and a status page

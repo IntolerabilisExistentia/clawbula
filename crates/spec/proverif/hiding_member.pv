@@ -1,0 +1,28 @@
+(* Identity hiding of handshake traffic against a malicious member or
+   lighthouse forwarding handshakes between two honest members A and B.
+   Certificate requests are excluded: in the real system any member can obtain
+   another member's certificate via a lighthouse-forwarded certificate request,
+   so identity is not hidden from members overall; this model checks only that
+   the handshake itself does not leak it. *)
+
+(* expect: true *)
+query attacker(dh(g, sA)).
+(* expect: true *)
+query attacker(dh(g, sB)).
+(* expect: true *)
+query attacker(sign(cask, (aA, dh(g, sA)))).
+(* expect: true *)
+query attacker(sign(cask, (aB, dh(g, sB)))).
+
+process
+  out(c, psk);
+  out(c, spk(cask));
+  let SA = dh(g, sA) in let SB = dh(g, sB) in
+  let sigA = sign(cask, (aA, SA)) in let sigB = sign(cask, (aB, SB)) in
+  (  (! InitiatorTo(false, aA, sA, sigA, aB, SB, sigB))
+   | (! InitiatorTo(false, aB, sB, sigB, aA, SA, sigA))
+   | (! new gen: bitstring; ! Responder(false, true, true, gen, aA, sA, sigA))
+   | (! new gen: bitstring; ! Responder(false, true, true, gen, aB, sB, sigB))
+   | (! in(c, x: exponent); new m: addr; event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  )

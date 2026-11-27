@@ -1,0 +1,7 @@
+(* Reachability sanity check for CertOutsiderWorld (expect false = reachable). *)
+(* expect: false *)
+query b: addr, req: bitstring; event(AnswerReq(b, req)).
+(* expect: false *)
+query a: addr, b: addr, pk: G, req: bitstring; event(CertLearned(a, b, pk, req)).
+
+process CertOutsiderWorld

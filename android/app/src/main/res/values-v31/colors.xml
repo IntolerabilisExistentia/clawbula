@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material You: the launcher icon follows the wallpaper colours. -->
+    <color name="launcher_background">@android:color/system_accent1_600</color>
+    <color name="launcher_foreground">@android:color/system_accent1_0</color>
+</resources>

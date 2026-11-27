@@ -1,0 +1,20 @@
+[package]
+name = "clawbula-daemon"
+description = "The clawbula daemon and its command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clawbula"
+path = "src/main.rs"
+
+[dependencies]
+clawbula-core.workspace = true
+clawbula-net.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true

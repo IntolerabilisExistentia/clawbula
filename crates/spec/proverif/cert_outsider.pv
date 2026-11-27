@@ -1,0 +1,23 @@
+(* Certificate request and reply against an outsider (certificates published). *)
+
+(* A request is answered only by the node a member addressed it to. *)
+(* expect: true *)
+query b: addr, a: addr, req: bitstring;
+  event(AnswerReq(b, req)) ==> event(ReqSent(a, b, req)).
+
+(* Known exception: the target node answers replayed copies of a valid request. *)
+(* expect: false *)
+query b: addr, a: addr, req: bitstring;
+  inj-event(AnswerReq(b, req)) ==> inj-event(ReqSent(a, b, req)).
+
+(* The requester learns a key bound by the CA to the requested address. *)
+(* expect: true *)
+query a: addr, b: addr, pk: G, req: bitstring;
+  event(CertLearned(a, b, pk, req)) ==> event(CASigned(b, pk)).
+
+(* The reply originated from b answering this request. *)
+(* expect: true *)
+query a: addr, b: addr, pk: G, req: bitstring;
+  event(CertLearned(a, b, pk, req)) ==> event(AnswerReq(b, req)).
+
+process CertOutsiderWorld

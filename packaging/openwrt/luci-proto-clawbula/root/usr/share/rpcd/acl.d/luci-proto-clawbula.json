@@ -1,0 +1,11 @@
+{
+	"luci-proto-clawbula": {
+		"description": "Grant access to the status of clawbula nodes",
+		"read": {
+			"ubus": {
+				"luci.clawbula": [ "getInstances" ]
+			},
+			"uci": [ "network" ]
+		}
+	}
+}

@@ -1,0 +1,11 @@
+(* Uniqueness half of injective message 2 authentication: A completes a
+   given handshake at most once. Combined with member_msg2.pv this
+   establishes injective correspondence, which ProVerif does not finish
+   as a single combined query. *)
+
+(* expect: true *)
+query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring, i: time, j: time;
+  event(InitDone(aA, aB, Si, Sb, Ei, Er, r2, c2))@i &&
+  event(InitDone(aA, aB, Si, Sb, Ei, Er, r2, c2))@j ==> i = j.
+
+process FixedMemberWorld(false, false, true, false, false)

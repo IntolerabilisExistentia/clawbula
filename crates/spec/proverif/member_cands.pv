@@ -1,0 +1,13 @@
+(* Candidate address secrecy against a malicious member or relaying
+   lighthouse: candidates in message 1 and message 2 remain secret from
+   everyone except the intended peer, unless that peer's static key is
+   compromised. *)
+
+(* expect: true *)
+query Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(InitSent(aA, aB, Si, Sb, Ei, t, r, cd)) && attacker(cd) ==> event(Comp(aB)).
+(* expect: true *)
+query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(RespSent(aB, aA, Sb, Si, Ei, Er, r2, c2)) && attacker(c2) ==> event(Comp(aA)).
+
+process FixedMemberWorld(false, false, true, true, false)

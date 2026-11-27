@@ -1,0 +1,162 @@
+//! Monotonic timestamps in nanoseconds with `std::time::Instant` semantics.
+//!
+//! Production code reads the system clock via [`Instant::now`] (under `std`);
+//! models and proofs construct synthetic timestamps with [`Instant::from_nanos`].
+
+use core::fmt;
+use core::ops::{Add, AddAssign, Sub, SubAssign};
+use core::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub struct Instant(u64);
+
+fn nanos(d: Duration) -> Option<u64> {
+    u64::try_from(d.as_nanos()).ok()
+}
+
+impl Instant {
+    pub const fn from_nanos(n: u64) -> Instant {
+        Instant(n)
+    }
+
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    pub fn checked_duration_since(self, earlier: Instant) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+    }
+
+    /// Returns `Duration::ZERO` if `earlier` is later than `self`.
+    pub fn saturating_duration_since(self, earlier: Instant) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    }
+
+    /// Alias for [`Instant::saturating_duration_since`], matching `std::time::Instant`.
+    pub fn duration_since(self, earlier: Instant) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+
+    pub fn checked_add(self, d: Duration) -> Option<Instant> {
+        self.0.checked_add(nanos(d)?).map(Instant)
+    }
+
+    pub fn checked_sub(self, d: Duration) -> Option<Instant> {
+        self.0.checked_sub(nanos(d)?).map(Instant)
+    }
+}
+
+#[cfg(any(feature = "std", test))]
+mod clock {
+    use super::Instant;
+    use std::time::Duration;
+
+    /// Offset far from zero (~146 years) so subtracting reasonable durations never underflows.
+    const ORIGIN: u64 = 1 << 62;
+
+    /// Returns time since boot including system suspend (`CLOCK_BOOTTIME`).
+    ///
+    /// Including sleep ensures that after a device wakes up, session and path
+    /// timers reflect the real time elapsed while peers kept ticking.
+    fn since_boot() -> Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid, writable `timespec`.
+        let r = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+        assert_eq!(r, 0, "clock_gettime(CLOCK_BOOTTIME)");
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    impl Instant {
+        pub fn now() -> Instant {
+            Instant(ORIGIN) + since_boot()
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            Instant::now().saturating_duration_since(*self)
+        }
+
+        /// Converts to a `std::time::Instant` offset by the remaining duration
+        /// from now, for sleep/timer waits (which do not advance during suspend).
+        pub fn to_std(self) -> std::time::Instant {
+            std::time::Instant::now() + self.saturating_duration_since(Instant::now())
+        }
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Instant;
+    fn add(self, d: Duration) -> Instant {
+        self.checked_add(d)
+            .expect("overflow when adding duration to instant")
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, d: Duration) {
+        *self = *self + d;
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Instant;
+    fn sub(self, d: Duration) -> Instant {
+        self.checked_sub(d)
+            .expect("overflow when subtracting duration from instant")
+    }
+}
+
+impl SubAssign<Duration> for Instant {
+    fn sub_assign(&mut self, d: Duration) {
+        *self = *self - d;
+    }
+}
+
+impl Sub<Instant> for Instant {
+    type Output = Duration;
+    fn sub(self, earlier: Instant) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+}
+
+impl fmt::Debug for Instant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{:09}s",
+            self.0 / 1_000_000_000,
+            self.0 % 1_000_000_000
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn arithmetic() {
+        let t = Instant::from_nanos(5_000_000_000);
+        let d = Duration::from_millis(1500);
+        assert_eq!((t + d) - t, d);
+        assert_eq!(t - (t + d), Duration::ZERO);
+        assert_eq!((t - d).as_nanos(), 3_500_000_000);
+        assert_eq!(t.checked_sub(Duration::from_secs(6)), None);
+        assert_eq!(format!("{t:?}"), "5.000000000s");
+    }
+
+    #[test]
+    fn the_system_clock() {
+        let t = Instant::now();
+        assert!(Instant::now() >= t);
+        // A second before boot is still a valid instant.
+        assert!(t - Duration::from_secs(1) < t);
+        let wait = (t + Duration::from_secs(60)).to_std() - std::time::Instant::now();
+        assert!(wait > Duration::from_secs(59) && wait <= Duration::from_secs(60));
+        assert!(t.to_std() <= std::time::Instant::now());
+    }
+}

@@ -1,0 +1,4 @@
+# Test fixtures, overriding the repository wide ignore of certs and keys.
+!*.crt
+!*.key
+!*.pub

@@ -1,0 +1,13 @@
+(* Responder session confirmation against a malicious member: once the
+   initiator's first packet confirms B's session, A completed that exact
+   handshake with B (addresses, static and ephemeral keys), even if B's
+   static key leaked. Injectivity and "B confirms once" hold manually because
+   each Responder reads at most one confirming packet with a fresh er (ProVerif
+   does not terminate on either query). *)
+
+(* expect: true *)
+query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(RespConfirm(aB, aA, Sb, Si, Ei, Er)) ==>
+    event(InitDone(aA, aB, Si, Sb, Ei, Er, r2, c2)).
+
+process FixedMemberWorld(false, false, false, true, false)

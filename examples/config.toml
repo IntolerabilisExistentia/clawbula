@@ -1,0 +1,288 @@
+# Example clawbula configuration (TOML).
+# At a minimum, edit [pki], [psk], [static_host_map], [lighthouse], and [firewall].
+#
+# Commented-out values show defaults. Unknown keys are rejected as errors.
+# Durations use strings such as "100ms", "30s", "10m", or "1h 30m".
+#
+# `--config` also accepts a directory: all *.toml files directly inside are loaded
+# in filename order, merging tables key by key and appending arrays of tables
+# (such as [[firewall.inbound]]).
+#
+# Validate a config and print all resolved defaults:
+#   clawbula --test --config <path>
+#
+# Send SIGHUP to reload configs, certificates, keys, and PSKs in place. If reloading
+# fails, the running node stays active on the previous config. Settings marked
+# "Needs a restart" (and changes to certificate networks) reject SIGHUP reloads.
+#
+# Cipher suite is fixed: X25519, Ed25519 certificates, AES-256-GCM, and SHA-256.
+# See docs/ARCHITECTURE.md for wire format and protocol details.
+
+# Number of worker thread pairs reading TUN and UDP queues. Values > 1 enable
+# IFF_MULTI_QUEUE on TUN and SO_REUSEPORT on UDP. Needs a restart.
+#routines = 1
+
+# Node credentials. Each field accepts a file path or inline PEM text.
+[pki]
+# Trusted CA certificate(s) created by `clawbula-cert ca`. CA networks define the
+# overlay IP range, which is excluded from all unsafe routes.
+ca = "/etc/clawbula/ca.crt"
+cert = "/etc/clawbula/host.crt"
+key = "/etc/clawbula/host.key"
+# Certificate SHA-256 fingerprints to reject.
+#blocklist = ["c99d4e650533b92061b09918e838a5a0a6aaee21eed1d12fd937682865936c72"]
+# Drop active tunnels if a peer's certificate expires or becomes invalid.
+#disconnect_invalid = true
+
+# Required network-wide pre-shared key(s) for Noise_IKpsk0 handshakes.
+# Every node must share a 32-byte base64 key (`clawbula-cert ca` writes net.psk;
+# `clawbula-cert psk` generates new keys). Provide either `key_files` or inline `keys`
+# (not both), up to 2 keys for rotation.
+#
+# Handshakes try the first key first and alternate with the second after 3 failed
+# attempts; both keys are accepted inbound. To rotate from k1 to k2:
+#   1. Deploy keys = ["<k2>", "<k1>"] on all nodes and SIGHUP each.
+#   2. Once every node has k2, switch to keys = ["<k2>"] and SIGHUP.
+[psk]
+key_files = ["/etc/clawbula/net.psk"]
+#keys = ["<base64 key from clawbula-cert psk>"]
+
+# Fixed underlay endpoints for hosts with known IP/DNS addresses (e.g. lighthouses):
+#   "<overlay ip>" = ["<routable ip or hostname>:<port>"]
+[static_host_map]
+"192.168.100.1" = ["100.64.22.11:443"]
+
+# DNS resolution settings for hostnames in static_host_map.
+[static_map]
+# How often to re-query DNS names.
+#cadence = "30s"
+# Address family to query: "ip4", "ip6", or "ip" (both).
+#network = "ip4"
+# Per-query timeout.
+#lookup_timeout = "250ms"
+
+# Lighthouses provide peer rendezvous and encrypted packet relaying.
+[lighthouse]
+# Enable lighthouse mode (requires a fixed listen.port; `hosts` should be empty).
+am_lighthouse = false
+
+# Keepalive interval to each lighthouse (+/- 20% jitter). Keep below NAT timeouts
+# (mobile networks often expire idle UDP mappings after ~30s). "0s" disables it.
+interval = "10s"
+
+# Overlay IPs of lighthouses to connect to (each must appear in static_host_map).
+# Leave empty on lighthouse nodes (a non-empty list logs a warning).
+hosts = ["192.168.100.1"]
+
+# Extra static underlay addresses to advertise ("ip:port"; port 0 uses actual listen port).
+#advertise_addrs = [
+#  "1.1.1.1:443",
+#  "1.2.3.4:0",
+#]
+
+# Filter which remote underlay CIDRs may be used for peer tunnels.
+# Most-specific CIDR wins. If all rules are true, default is deny (and vice versa);
+# mixing allow and deny requires an explicit "0.0.0.0/0" or "::/0" default.
+[lighthouse.remote_allow_list]
+#"172.16.0.0/12" = false
+#"0.0.0.0/0" = true
+#"10.0.0.0/8" = false
+#"10.42.42.0/24" = true
+
+# Filter which local interfaces and CIDRs are advertised as candidates (and counted
+# as on-link). By default on Linux, down interfaces are excluded, and virtual links
+# (veth, tun, wg, etc.) and bridges without a physical port are excluded unless they
+# are up and carry a default route. `interfaces` regexes match full interface names
+# and override the default.
+[lighthouse.local_allow_list]
+#interfaces = { "wg0" = true }
+#interfaces = { "eth1" = false, "wwan.*" = false }
+#"10.0.0.0/8" = true
+
+# Underlay UDP socket settings. Lighthouses need a fixed port (e.g. 443); other nodes
+# should normally use port 0 (random ephemeral port).
+[listen]
+# Bind address ("::" for dual-stack, "0.0.0.0" for IPv4 only).
+host = "::"
+port = 0
+# Max packets per receive/send batch syscall. With udp_offloads enabled, each receive
+# slot reserves 64 KiB (~4 MiB per routine at batch=64). Needs a restart.
+#batch = 64
+# Socket buffer sizes in bytes (default is 0 = OS default; 10 MiB shown as an example;
+# Linux doubles the requested value).
+#read_buffer = 10485760
+#write_buffer = 10485760
+# SO_MARK applied to clawbula's own underlay UDP packets so Linux policy routing keeps
+# them out of clawbula's route table. Must be non-zero. Needs a restart.
+#so_mark = 42420
+# Enable Linux UDP GSO (kernel >= 4.18) and GRO (kernel >= 5.12), falling back
+# automatically if unsupported. Needs a restart.
+#udp_offloads = true
+# Answer direct underlay certificate requests (outside a lighthouse). Lighthouses always
+# answer; normal nodes only need this in lighthouse-free static-peer setups.
+#public = false
+
+# Authoritative overlay DNS server resolving host certificate names under `suffix`
+# (A/AAAA for overlay IPs, PTR for reverse lookups, wildcard matching for subdomains
+# like "app.laptop.<suffix>"). Never recurses; configure split DNS in your resolver
+# (e.g. `resolvectl dns clawbula1 <ip>` and `resolvectl domain clawbula1 '~mynet.internal'`).
+# On Android 10+, setting `suffix` without `[android] dns` enables automatic split DNS
+# (unless Android Private DNS is active).
+[dns]
+#enabled = false
+# Bind address ("ip" defaults to port 53). Default: first overlay address, port 53.
+#listen = "10.100.0.1:53"
+# Zone suffix (e.g. "mynet.internal"). Empty serves bare certificate names.
+#suffix = "mynet.internal"
+# Record and negative-cache TTL.
+#ttl = "60s"
+
+# TUN interface and routing settings. Overlay IP addresses come from pki.cert.
+[tun]
+# Run without a local TUN interface (useful for unprivileged lighthouses). Needs a restart.
+disabled = false
+# TUN device name (OS chooses if omitted). Needs a restart.
+dev = "clawbula1"
+drop_local_broadcast = false
+drop_multicast = false
+# TUN transmit queue length. Needs a restart.
+tx_queue = 500
+# Interface MTU (500..=65520; default 1300 is safe over the internet).
+mtu = 1300
+# Enable Linux TUN TSO/USO and checksum offloads. Needs a restart.
+#use_offloads = false
+
+# Linux policy routing: clawbula installs its routes into `route_table` (proto 176)
+# with two ip rules at `rule_priority` and `rule_priority + 1` separating marked
+# underlay UDP from overlay/unsafe routes. More-specific routes from `main` get throw
+# routes so LANs, Docker bridges, and other VPNs stay reachable under a full tunnel.
+# IPv4 full tunnels require loose or disabled rp_filter (`rp_filter=2`).
+# Change both values if running multiple instances on one host. Needs a restart.
+#route_table = 42420
+#rule_priority = 32420
+
+# Per-route MTU overrides.
+#routes = [
+#  { mtu = 8800, route = "10.0.0.0/16" },
+#]
+
+# Route non-overlay CIDRs through overlay gateways (supports weighted ECMP).
+# Gateway certificates and the CA must authorize the routed CIDR under unsafe_networks.
+# The CA's overlay range is always subtracted from unsafe routes.
+#
+#[[tun.unsafe_routes]]
+#route = "172.16.1.0/24"
+#via = "192.168.100.99"
+#mtu = 1300
+#metric = 100
+#install = true
+#
+# Weighted ECMP example:
+#[[tun.unsafe_routes]]
+#route = "192.168.88.0/24"
+#via = [{ gateway = "10.0.0.1", weight = 10 }, { gateway = "10.0.0.2", weight = 5 }]
+#
+# Full-tunnel exit node example (gateway host needs ip_forward=1 and NAT masquerading):
+#[[tun.unsafe_routes]]
+#route = "0.0.0.0/0"
+#via = "10.0.0.1"
+#
+#[[tun.unsafe_routes]]
+#route = "::/0"
+#via = "10.0.0.1"
+
+[logging]
+# "trace", "debug", "info", "warn", or "error".
+# Avoid debug/trace in production (high CPU overhead and logs untrusted peer events).
+level = "info"
+# "text" or "json". Needs a restart.
+format = "text"
+# Omit timestamps when systemd/journald already records them.
+#disable_timestamp = false
+
+# Unix socket queried by `clawbula status` (Linux, mode 0600).
+# Defaults to /run/clawbula/<tun.dev>.sock. Empty string disables it. Needs a restart.
+[control]
+#socket = "/run/clawbula/clawbula1.sock"
+
+# Android-only settings (ignored on Linux).
+#[android]
+# Per-app split tunneling by package name (set at most one of included_apps / excluded_apps).
+#included_apps = ["org.mozilla.firefox", "com.termux"]
+#excluded_apps = ["com.android.vending"]
+# Full DNS resolver(s) for VPN apps (overrides [dns] split interception).
+#dns = ["10.100.0.1"]
+#search_domains = ["mynet.internal"]
+
+# Optional extra traffic obfuscation (per-sender; peers do not need matching settings).
+# Even at defaults, the wire format has no fixed plaintext bytes.
+[obfuscation]
+# Random junk datagrams (< 400 bytes) sent before handshake message 1 and new flows.
+# Useful on networks that block UDP flows starting with a large random datagram.
+#junk_count = 0
+#junk_size = [40, 300]
+# Mask the 4-byte session index with an extra AES block so flow packets share no bytes.
+#mask_index = true
+# Random inner padding [min, max] bytes on data packets (up to 1024, clamped to MTU).
+#pad_data = [0, 0]
+
+# Per-peer connectivity policy (first matching rule wins; default is "direct").
+# Each pair gets the lower level of both sides. Lighthouses are always "direct".
+# Levels: "direct", "relay" (lighthouse only, no address sharing), "none" (drop handshakes).
+#[[isolation]]
+#groups = ["guest"]
+#level = "relay"
+
+# Default-deny firewall. Rules match:
+#   port AND proto AND (ca_sha) AND (host OR groups OR cidr) AND (local_cidr)
+# On unsafe-route gateways and exit nodes, rules without `local_cidr` match only
+# the host's own overlay addresses; set `local_cidr` (or "any") to match routed traffic.
+[firewall]
+# Action for unmatched packets: "drop" or "reject" (TCP RST / ICMP prohibited).
+outbound_action = "drop"
+inbound_action = "drop"
+
+[firewall.conntrack]
+tcp_timeout = "12m"
+udp_timeout = "3m"
+default_timeout = "10m"
+# Per-worker conntrack cache TTL (default "1s" when routines > 1; "0s" disables).
+#routine_cache_timeout = "1s"
+
+# Allow all outbound traffic
+[[firewall.outbound]]
+port = "any"
+proto = "any"
+host = "any"
+
+# Allow ICMP from any overlay host
+[[firewall.inbound]]
+port = "any"
+proto = "icmp"
+host = "any"
+
+# Allow TCP/443 from hosts with both "laptop" and "home" groups
+[[firewall.inbound]]
+port = 443
+proto = "tcp"
+groups = ["laptop", "home"]
+
+# Allow TCP/8080 to an unsafe-route subnet from "remote_client" hosts
+[[firewall.inbound]]
+port = 8080
+proto = "tcp"
+groups = ["remote_client"]
+local_cidr = "172.16.1.0/24"
+
+# Exit node inbound example (allow routed traffic for "laptop" hosts):
+#[[firewall.inbound]]
+#port = "any"
+#proto = "any"
+#groups = ["laptop"]
+#local_cidr = "0.0.0.0/0"
+#
+#[[firewall.inbound]]
+#port = "any"
+#proto = "any"
+#groups = ["laptop"]
+#local_cidr = "::/0"

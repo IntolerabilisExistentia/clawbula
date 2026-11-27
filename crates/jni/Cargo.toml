@@ -1,0 +1,24 @@
+[package]
+name = "clawbula-jni"
+description = "libclawbula.so, the native side of the Android app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# libclawbula.so, the name the app loads. rustdoc would write it over the
+# daemon's `clawbula` binary docs, and there is little to read here anyway.
+name = "clawbula"
+crate-type = ["cdylib", "rlib"]
+doc = false
+
+[dependencies]
+clawbula-core.workspace = true
+clawbula-net.workspace = true
+ipnet.workspace = true
+jni-sys = "0.3"
+parking_lot.workspace = true
+serde_json.workspace = true
+toml_edit = "0.25.15"
+tracing.workspace = true
+tracing-subscriber.workspace = true

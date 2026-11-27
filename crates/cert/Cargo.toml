@@ -1,0 +1,21 @@
+[package]
+name = "clawbula-cert"
+description = "Create, sign, inspect and verify clawbula certificates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clawbula-core.workspace = true
+anyhow.workspace = true
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+clap.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

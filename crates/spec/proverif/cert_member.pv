@@ -1,0 +1,13 @@
+(* Certificate request and reply against a malicious member. *)
+
+(* No misbinding: any key learned for b was signed by the CA for b. *)
+(* expect: true *)
+query a: addr, b: addr, pk: G, req: bitstring;
+  event(CertLearned(a, b, pk, req)) ==> event(CASigned(b, pk)).
+
+(* Any member holding psk can construct a valid reply carrying b's public certificate. *)
+(* expect: false *)
+query a: addr, b: addr, pk: G, req: bitstring;
+  event(CertLearned(a, b, pk, req)) ==> event(AnswerReq(b, req)).
+
+process CertMemberWorld

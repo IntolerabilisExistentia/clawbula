@@ -1,0 +1,13 @@
+(* Reachability sanity check for handshake events in OutsiderWorld. *)
+(* expect: false *)
+query b: addr, a: addr, Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(RespSent(b, a, Sb, Si, Ei, Er, r2, c2)).
+(* expect: false *)
+query a: addr, b: addr, Si: G, rs: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(InitDone(a, b, Si, rs, Ei, Er, r2, c2)).
+(* expect: false *)
+query a: addr, b: addr, ki: key; event(InitKey(a, b, ki)).
+(* expect: false *)
+query b: addr, Ei: G; event(Resent(b, Ei)).
+
+process OutsiderWorld(true, false)

@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Clawbula</string>
+    <string name="channel_name">VPN status</string>
+    <!-- The peers, our addresses. -->
+    <string name="notif_text">%1$s · %2$s</string>
+
+    <!-- Status -->
+    <string name="connected">Connected</string>
+    <string name="connecting">Connecting…</string>
+    <string name="disconnected">Disconnected</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="uptime">Up %1$s</string>
+    <string name="always_on">Always-on</string>
+    <string name="lockdown">Blocking without VPN</string>
+    <string name="reloaded">Config applied</string>
+    <string name="reload_failed">Reload failed, still running the previous config: %1$s</string>
+    <string name="revoked">VPN permission revoked or another VPN started</string>
+    <string name="no_config">No config imported</string>
+    <string name="no_permission">VPN permission not granted</string>
+    <string name="vpn_settings">Always-on &amp; kill switch</string>
+    <string name="always_on_off">Off</string>
+    <string name="lockdown_off">Other connections allowed</string>
+
+    <!-- What is wrong with a running node; the short ones fit a Quick Settings tile. -->
+    <string name="problem_cert_expired">Certificate expired</string>
+    <string name="problem_cert_expired_short">Cert expired</string>
+    <string name="problem_no_network">No network</string>
+    <string name="problem_no_lighthouse">No lighthouse reachable</string>
+    <string name="problem_no_lighthouse_short">No lighthouse</string>
+    <string name="problem_cert_expiring">Certificate expires in %1$s</string>
+    <string name="tile_off">Off</string>
+    <string name="tile_failed">Failed to start</string>
+    <string name="tile_no_config">No config</string>
+    <plurals name="peers_count">
+        <item quantity="one">%d peer</item>
+        <item quantity="other">%d peers</item>
+    </plurals>
+    <!-- "3 peers", "1 relayed". -->
+    <string name="peers_and_relayed">%1$s · %2$s</string>
+    <string name="peers_none">No peers yet</string>
+    <string name="peers_connecting">Connecting to peers…</string>
+    <string name="transport_wifi">Wi-Fi</string>
+    <string name="transport_cellular">Cellular</string>
+    <string name="transport_ethernet">Ethernet</string>
+    <string name="transport_other">Network</string>
+
+    <!-- Peers -->
+    <string name="peers">Peers</string>
+    <string name="no_peers">none yet</string>
+    <!-- Total · direct · relayed. -->
+    <string name="peer_summary">%1$d · %2$s · %3$s</string>
+    <plurals name="peers_direct">
+        <item quantity="one">%d direct</item>
+        <item quantity="other">%d direct</item>
+    </plurals>
+    <plurals name="peers_relayed">
+        <item quantity="one">%d relayed</item>
+        <item quantity="other">%d relayed</item>
+    </plurals>
+    <string name="direct">direct</string>
+    <string name="relayed">relayed</string>
+    <string name="path_lan">LAN</string>
+    <!-- The relay's name. -->
+    <string name="via">via %1$s</string>
+    <!-- Last packet received, received, sent. -->
+    <string name="peer_seen">seen %1$s · ↓ %2$s ↑ %3$s</string>
+    <!-- Handshake time, received, sent. -->
+    <string name="peer_line">handshake %1$s · ↓ %2$s ↑ %3$s</string>
+    <string name="this_node">This node: %1$s</string>
+    <!-- Network id, received, sent. -->
+    <string name="node_line">network %1$s · ↓ %2$s ↑ %3$s</string>
+    <!-- Attempts, for how long. -->
+    <string name="handshaking">connecting · %1$s · %2$s</string>
+    <plurals name="attempts">
+        <item quantity="one">%d attempt</item>
+        <item quantity="other">%d attempts</item>
+    </plurals>
+    <string name="lighthouse">lighthouse</string>
+    <string name="vpn_not_running">The VPN is not running</string>
+    <string name="peer_gone">No tunnel with this peer right now</string>
+
+    <!-- Peer and node details -->
+    <string name="connection">Connection</string>
+    <string name="endpoint">Endpoint</string>
+    <string name="relayed_via">Relayed via</string>
+    <string name="no_path">no path</string>
+    <string name="latest_handshake">Latest handshake</string>
+    <string name="last_received">Last received</string>
+    <string name="last_sent">Last sent</string>
+    <string name="up_for">Up for</string>
+    <string name="started_by">Tunnel started by</string>
+    <string name="started_by_us">this device</string>
+    <string name="started_by_peer">the peer</string>
+    <string name="sessions">Sessions</string>
+    <string name="psk">Pre-shared key</string>
+    <string name="psk_fallback">the fallback (second) key</string>
+    <string name="transfer">Transfer</string>
+    <string name="received">Received</string>
+    <string name="sent">Sent</string>
+    <!-- Bytes, packets. -->
+    <plurals name="bytes_packets">
+        <item quantity="one">%1$s in %2$d packet</item>
+        <item quantity="other">%1$s in %2$d packets</item>
+    </plurals>
+    <string name="node_transfer">↓ %1$s ↑ %2$s</string>
+    <string name="rate">Rate</string>
+    <string name="relaying_for">Relaying for</string>
+    <string name="peer">Peer</string>
+    <string name="certificate">Certificate</string>
+    <string name="vpn_addresses">VPN addresses</string>
+    <string name="role">Role</string>
+    <string name="groups">Groups</string>
+    <string name="ca">CA</string>
+    <string name="expires">Expires</string>
+    <!-- Date, how long from now. -->
+    <string name="expires_in">%1$s (in %2$s)</string>
+    <string name="expired_ago">%1$s (expired %2$s ago)</string>
+    <string name="fingerprint">Fingerprint</string>
+    <string name="node">Node</string>
+    <string name="network_id">Network id</string>
+    <string name="listening">Listening on</string>
+    <string name="lighthouses">Lighthouses</string>
+    <string name="known_hosts">Known hosts</string>
+    <string name="handshakes_in_progress">Handshakes in progress</string>
+    <string name="counters">Counters</string>
+    <string name="unsafe_networks">Unsafe networks</string>
+    <string name="lighthouse_down">no tunnel</string>
+    <string name="version">Version</string>
+    <string name="copy_debug_report">Copy debug report</string>
+    <string name="debug_report_copied">Debug report copied</string>
+    <string name="underlay">Underlay</string>
+    <string name="networks">Networks</string>
+    <string name="vpn_interface">VPN interface</string>
+    <string name="routes">Routes</string>
+    <string name="mtu">MTU</string>
+    <string name="dns">DNS</string>
+    <string name="dns_network">The network\'s DNS servers</string>
+    <string name="dns_server">Overlay DNS server</string>
+    <string name="search_domains">Search domains</string>
+
+    <!-- Config -->
+    <string name="welcome_title">Import a config</string>
+    <string name="welcome_text">Clawbula runs from one TOML config with the certificate, the key, the CA and the pre-shared key written inline (pki.ca, pki.cert and pki.key as PEM text, psk.keys). Import the file or paste its text.</string>
+    <string name="import_file">Import file</string>
+    <string name="paste">Paste</string>
+    <string name="paste_config">Paste from clipboard</string>
+    <string name="clipboard_empty">The clipboard has no text</string>
+    <string name="edit_config">Edit config</string>
+    <string name="delete_config">Delete config</string>
+    <string name="delete_confirm">Delete the config with its keys and certificates? The VPN stops.</string>
+    <string name="delete">Delete</string>
+    <string name="deleted">Config deleted</string>
+    <string name="config_invalid">Config has an error</string>
+    <string name="invalid">Invalid config: %1$s</string>
+    <string name="import_failed">Import failed: %1$s</string>
+    <string name="save_failed">Saving failed: %1$s</string>
+    <string name="saved">Config saved</string>
+    <string name="saved_applying">Config saved, applying…</string>
+
+    <!-- Editor -->
+    <string name="back">Back</string>
+    <string name="more">More</string>
+    <string name="close">Close</string>
+    <string name="save">Save</string>
+    <string name="unsaved">Unsaved changes</string>
+    <string name="error_at_line">Error at line %1$d</string>
+    <string name="go_to_line">Go to line</string>
+    <string name="discard_title">Discard changes?</string>
+    <string name="discard_text">The edits to the config are not saved.</string>
+    <string name="discard">Discard</string>
+    <string name="keep_editing">Keep editing</string>
+
+    <!-- Split tunneling -->
+    <string name="split_tunneling">Split tunneling</string>
+    <string name="split_all">All apps</string>
+    <string name="split_include">Only</string>
+    <string name="split_exclude">Except</string>
+    <string name="split_all_help">Every app uses the VPN.</string>
+    <string name="split_include_help">Only the selected apps use the VPN (android.included_apps).</string>
+    <string name="split_exclude_help">Every app except the selected ones uses the VPN (android.excluded_apps).</string>
+    <string name="split_apply_help">Saving reconnects a running VPN.</string>
+    <string name="split_all_summary">All apps use the VPN</string>
+    <string name="split_include_summary">Only selected apps use the VPN: %1$d</string>
+    <string name="split_exclude_summary">Apps that bypass the VPN: %1$d</string>
+    <string name="split_unknown">Fix the config first</string>
+    <string name="search_apps">Search apps</string>
+    <string name="show_system_apps">System apps</string>
+    <plurals name="selected_count">
+        <item quantity="one">%d selected</item>
+        <item quantity="other">%d selected</item>
+    </plurals>
+    <string name="not_installed">%1$s (not installed)</string>
+
+    <!-- Logs -->
+    <string name="logs">Logs</string>
+    <string name="search_logs">Search</string>
+    <string name="level_filter">Level</string>
+    <string name="level_all">Everything</string>
+    <string name="level_debug">Debug and above</string>
+    <string name="level_info">Info and above</string>
+    <string name="level_warn">Warnings and errors</string>
+    <string name="level_error">Errors</string>
+    <string name="follow">Follow</string>
+    <string name="copy">Copy</string>
+    <string name="share">Share</string>
+    <string name="clear">Clear</string>
+    <plurals name="copied_lines">
+        <item quantity="one">Copied %d line</item>
+        <item quantity="other">Copied %d lines</item>
+    </plurals>
+    <string name="no_logs">No log lines yet</string>
+    <string name="no_matching_logs">No matching lines</string>
+</resources>

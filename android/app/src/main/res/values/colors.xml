@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Launcher icon without Material You (before Android 12): our red. -->
+    <color name="launcher_background">#FFE8472A</color>
+    <color name="launcher_foreground">#FFFFFFFF</color>
+</resources>

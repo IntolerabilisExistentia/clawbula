@@ -1,0 +1,33 @@
+# Builds the package from this checkout: `cargo xtask dist arch`, or
+# `makepkg` in this directory. The binaries are the static musl ones of the
+# Linux tarball.
+pkgname=clawbula
+pkgver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml")
+pkgrel=1
+pkgdesc='Overlay VPN node'
+arch=(x86_64)
+license=(MIT)
+# Kept as cargo builds them: makepkg's strip and debug package would make
+# them differ from the tarball's.
+options=(!strip !debug !lto)
+
+_root=$startdir/../..
+_target=x86_64-unknown-linux-musl
+
+build() {
+  cd "$_root"
+  # Without makepkg's compiler flags, which would rebuild everything.
+  env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS -u LDFLAGS \
+    "${CARGO:-cargo}" build --release --locked --target $_target \
+    -p clawbula-daemon -p clawbula-cert
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 -t "$pkgdir/usr/bin" target/$_target/release/{clawbula,clawbula-cert}
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" packaging/systemd/clawbula@.service
+  install -Dm644 packaging/systemd/clawbula.sysusers "$pkgdir/usr/lib/sysusers.d/clawbula.conf"
+  install -Dm644 packaging/systemd/clawbula.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/clawbula.conf"
+  install -Dm644 examples/config.toml "$pkgdir/usr/share/doc/clawbula/config.toml"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/clawbula" LICENSE
+}

@@ -1,0 +1,511 @@
+//! Wire format layouts, sizes, and header helpers for the data path.
+//!
+//! Datagrams carry no outer type byte and fall into two categories:
+//!
+//! - **Session packets** (and handshake message 2, dispatched the same way
+//!   via the first 4 bytes):
+//!
+//!   ```text
+//!   0      4         9     12      16                 len-16      len
+//!   | idx  | counter | ack | clock | AES-256-GCM ciphertext | tag (16) |
+//!   ```
+//!
+//!   - `counter` (40 bits): AEAD nonce.
+//!   - `ack` (24 bits): low 24 bits of `newest_roaming_counter + 1` accepted
+//!     from the peer on this session (`0` if none), used by
+//!     `clawbula_machines::node::answers` to confirm delivery.
+//!   - `clock` ([`Clock`]): 15-bit local path-move counter, 1-bit flag
+//!     indicating whether the last move followed a peer move, and 15-bit echo
+//!     of the peer's move counter.
+//!
+//!   `counter`, `ack`, and `clock` are XORed with header protection; the AEAD
+//!   authenticates the unmasked header as AAD. The first plaintext byte is the
+//!   inner type ([`Inner`]). For session packets and message 2, `idx` may
+//!   optionally be masked (`obfuscation.mask_index`) with the receiver's
+//!   [`index_key`] so packets share no plaintext bytes; receivers accept both
+//!   masked and unmasked indices.
+//! - **Handshake message 1** and **certificate requests**
+//!   (`handshake::cert_request`): carry no session header, are recognized by
+//!   length ([`MSG1_MIN`]..=[`MSG1_MAX`]) when the leading 4 bytes match no
+//!   known session index, and are distinguished by their trailing MACs.
+//!   Certificate replies match by an unmasked, single-use 4-byte index
+//!   (requests are anonymous, so the responder lacks the sender's static key).
+//!
+//! All other datagrams are silently dropped as junk.
+
+use crate::crypto::TAG_LEN;
+use crate::crypto::hp::{HP_MASK_LEN, HP_SAMPLE_LEN, HpKey};
+
+pub const INDEX_LEN: usize = 4;
+pub const HEADER_LEN: usize = INDEX_LEN + COUNTER_LEN + ACK_LEN + CLOCK_LEN;
+pub const COUNTER_LEN: usize = 5;
+pub const ACK_LEN: usize = 3;
+pub const CLOCK_LEN: usize = 4;
+/// First counter value that does not fit in the 40-bit wire field.
+pub const COUNTER_LIMIT: u64 = 1 << (8 * COUNTER_LEN);
+/// Bitmask for the 24-bit acknowledgement field ([`acks`]).
+pub const ACK_MASK: u32 = (1 << (8 * ACK_LEN)) - 1;
+const _: () = assert!(HEADER_LEN - INDEX_LEN == HP_MASK_LEN);
+/// Minimum valid session packet length. Guaranteed to be at least
+/// `HEADER_LEN + HP_SAMPLE_LEN` so the header-protection sample always exists.
+pub const MIN_SESSION_PACKET: usize = HEADER_LEN + 1 + TAG_LEN;
+const _: () = assert!(MIN_SESSION_PACKET >= HEADER_LEN + HP_SAMPLE_LEN);
+
+/// Wire encoding length of a VPN address: 16 bytes (IPv4 stored as IPv4-mapped IPv6).
+pub const VPN_ADDR_LEN: usize = 16;
+
+#[inline]
+pub fn put_vpn_addr(addr: std::net::IpAddr) -> [u8; VPN_ADDR_LEN] {
+    match addr {
+        std::net::IpAddr::V4(a) => a.to_ipv6_mapped(),
+        std::net::IpAddr::V6(a) => a,
+    }
+    .octets()
+}
+
+/// Decodes a 16-byte wire VPN address ([`put_vpn_addr`]), normalizing
+/// IPv4-mapped IPv6 addresses back to IPv4.
+#[inline]
+pub fn get_vpn_addr(b: &[u8]) -> Option<std::net::IpAddr> {
+    let a: [u8; VPN_ADDR_LEN] = b.try_into().ok()?;
+    Some(std::net::IpAddr::from(a).to_canonical())
+}
+
+/// Relay-forward plaintext prefix: type byte plus 16-byte peer VPN address.
+/// Fixed width so relays can swap the address in place without shifting the
+/// inner packet.
+pub const RELAY_PREFIX: usize = 1 + VPN_ADDR_LEN;
+pub const RELAY_FORWARD: u8 = 0x04;
+pub const RELAY_OVERHEAD: usize = HEADER_LEN + RELAY_PREFIX + TAG_LEN;
+
+#[inline]
+pub fn put_relay_prefix(out: &mut [u8], addr: std::net::IpAddr) {
+    out[0] = RELAY_FORWARD;
+    out[1..RELAY_PREFIX].copy_from_slice(&put_vpn_addr(addr));
+}
+
+/// Extracts the peer VPN address from a relay-forward plaintext prefix.
+#[inline]
+pub fn get_relay_prefix(plain: &[u8]) -> Option<std::net::IpAddr> {
+    if *plain.first()? != RELAY_FORWARD {
+        return None;
+    }
+    get_vpn_addr(plain.get(1..RELAY_PREFIX)?)
+}
+
+// ---- handshake ------------------------------------------------------
+
+/// Minimum datagram size treated as handshake message 1; shorter unknown-index
+/// datagrams are discarded as junk.
+pub const MSG1_MIN: usize = 400;
+/// Maximum datagram size treated as handshake message 1 (fits in a single UDP
+/// datagram on typical paths).
+pub const MSG1_MAX: usize = 1200;
+/// Fixed bytes in a handshake payload: index (4), role (1), cert length (2),
+/// candidate count (1). Message 1 appends an 8-byte timestamp ([`HS_STAMP_LEN`]).
+pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 2 + 1;
+pub const HS_STAMP_LEN: usize = 8;
+pub const MSG1_BASE: usize = crate::crypto::noise::MSG1_OVERHEAD + HS_PAYLOAD_FIXED + HS_STAMP_LEN;
+pub const MSG2_BASE: usize = INDEX_LEN + crate::crypto::noise::MSG2_OVERHEAD + HS_PAYLOAD_FIXED;
+pub const MAX_HANDSHAKE_CERT: usize = MSG1_MAX - MSG1_BASE;
+
+/// Returns true if `len` falls in the valid message 1 length range.
+#[inline]
+pub fn is_msg1_len(len: usize) -> bool {
+    (MSG1_MIN..=MSG1_MAX).contains(&len)
+}
+
+// ---- inner types -----------------------------------------------------
+
+/// Defines [`Inner`] from its wire table: byte tag, name, framed flag, and
+/// whether it counts as data for WireGuard keepalive/dead-peer timers.
+macro_rules! inner_types {
+    (
+        $(#[$im:meta])* $ip:ident = $ipat:pat, $iname:literal, $iframe:expr, $idata:expr;
+        $($(#[$m:meta])* $variant:ident = $byte:literal, $name:literal, $frame:expr, $data:expr;)*
+    ) => {
+        /// First plaintext byte of a session packet.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Inner {
+            $(#[$im])*
+            $ip,
+            $($(#[$m])* $variant,)*
+        }
+
+        impl Inner {
+            /// Type byte for non-IP messages (`None` for IP packets, which use
+            /// their own version nibble).
+            pub const fn byte(self) -> Option<u8> {
+                match self {
+                    Inner::$ip => None,
+                    $(Inner::$variant => Some($byte),)*
+                }
+            }
+
+            /// Parses an inner type byte; returns `None` for reserved values.
+            #[inline]
+            pub const fn from_byte(b: u8) -> Option<Inner> {
+                Some(match b {
+                    $ipat => Inner::$ip,
+                    $($byte => Inner::$variant,)*
+                    _ => return None,
+                })
+            }
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    Inner::$ip => $iname,
+                    $(Inner::$variant => $name,)*
+                }
+            }
+
+            /// True if encoded as `type | body_len (u16) | body | padding`.
+            pub const fn is_framed(self) -> bool {
+                match self {
+                    Inner::$ip => $iframe,
+                    $(Inner::$variant => $frame,)*
+                }
+            }
+
+            /// True if this message arms the sender's dead-peer timer and
+            /// requires a reply (or keepalive) from the receiver.
+            #[inline]
+            pub const fn is_data(self) -> bool {
+                match self {
+                    Inner::$ip => $idata,
+                    $(Inner::$variant => $data,)*
+                }
+            }
+        }
+    };
+}
+
+// Non-data messages: keepalives (which are the reply), path probes/replies
+// (probes to unreachable candidates must not trigger dead-peer detection),
+// and punch requests (answered by probes).
+inner_types! {
+    /// `0x4X` / `0x6X`: IPv4 or IPv6 packet; trailing bytes beyond the IP
+    /// packet's total length are padding (`obfs::DataPad`).
+    Ip = 0x40..=0x4f | 0x60..=0x6f, "ip", false, true;
+    /// `0x01`: connectivity test request; answered with `TestReply`.
+    TestRequest = 0x01, "test_request", true, true;
+    /// `0x02`: connectivity test reply and keepalive (never answered). Replies
+    /// to a request include the observed source address (empty if relayed) so
+    /// a lighthouse can report a node's reflexive address.
+    TestReply = 0x02, "test_reply", true, false;
+    /// `0x03`: relay control message (unreachable notice from a relay).
+    RelayControl = 0x03, "relay_control", true, true;
+    /// `0x04`: relay forward containing a 16-byte peer VPN address followed by
+    /// a complete session packet.
+    RelayForward = 0x04, "relay_forward", false, true;
+    /// `0x05`: path probe carrying a random token; answered with
+    /// `PathProbeReply` to the probe's source address. Never roams.
+    PathProbe = 0x05, "path_probe", true, false;
+    /// `0x06`: echoes a path probe's token. Never roams.
+    PathProbeReply = 0x06, "path_probe_reply", true, false;
+    /// `0x07`: punch request listing sender candidates for the receiver to
+    /// probe in order to open its NAT.
+    Punch = 0x07, "punch", true, false;
+    /// `0x08`: certificate lookup sent to a lighthouse (`node::lookup`).
+    CertLookup = 0x08, "cert_lookup", true, false;
+    /// `0x09`: full certificate returned in response to `CertLookup`.
+    CertFound = 0x09, "cert_found", true, false;
+}
+
+impl Inner {
+    /// Maps this wire type to the state-machine packet kind used by
+    /// [`clawbula_machines::node::receive`].
+    pub const fn rule_kind(self) -> clawbula_machines::node::Kind {
+        use clawbula_machines::node::{Kind, Packet};
+        match self {
+            Inner::Ip => Kind::Session(Packet::Data),
+            Inner::TestRequest => Kind::Session(Packet::TestRequest),
+            Inner::TestReply => Kind::Session(Packet::TestReply),
+            Inner::PathProbe => Kind::Probe,
+            Inner::PathProbeReply => Kind::ProbeReply,
+            Inner::Punch => Kind::Punch,
+            k => Kind::Other { data: k.is_data() },
+        }
+    }
+
+    /// True for path probes and replies, which test a candidate without moving
+    /// the active remote address.
+    #[inline]
+    pub const fn is_path_probe(self) -> bool {
+        matches!(self, Inner::PathProbe | Inner::PathProbeReply)
+    }
+
+    /// True if receiving the newest packet of this kind may roam the tunnel's
+    /// remote address. Excludes probes, probe replies, and punch requests
+    /// (which intentionally arrive via relays).
+    #[inline]
+    pub const fn roams(self) -> bool {
+        !matches!(
+            self,
+            Inner::PathProbe | Inner::PathProbeReply | Inner::Punch
+        )
+    }
+}
+
+/// Framed control message header length: 1-byte type + 2-byte big-endian length.
+pub const FRAME_LEN: usize = 3;
+
+/// Returns the body slice of a framed control message, ignoring trailing
+/// padding, or `None` if truncated.
+#[inline]
+pub fn frame_body(plaintext: &[u8]) -> Option<&[u8]> {
+    let len = u16::from_be_bytes([*plaintext.get(1)?, *plaintext.get(2)?]) as usize;
+    plaintext.get(FRAME_LEN..FRAME_LEN + len)
+}
+
+// ---- session header ----------------------------------------------------
+
+pub use clawbula_machines::path::Clock;
+
+/// Writes an *unmasked* session header (the form authenticated as AEAD AAD).
+/// Call [`protect`] after encryption. `counter` must be `< COUNTER_LIMIT`;
+/// `ack` is `newest_peer_counter + 1` (`0` for none) and is truncated to 24 bits.
+///
+/// Panics if `buf.len() < HEADER_LEN`.
+#[inline]
+pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, clock: Clock) {
+    debug_assert!(counter < COUNTER_LIMIT);
+    put_index(buf, index);
+    let c = INDEX_LEN + COUNTER_LEN;
+    buf[INDEX_LEN..c].copy_from_slice(&counter.to_be_bytes()[8 - COUNTER_LEN..]);
+    let a = c + ACK_LEN;
+    buf[c..a].copy_from_slice(&(ack as u32 & ACK_MASK).to_be_bytes()[4 - ACK_LEN..]);
+    let moves = clock.moves & Clock::MOVES | u16::from(clock.follows) << 15;
+    buf[a..a + 2].copy_from_slice(&moves.to_be_bytes());
+    buf[a + 2..HEADER_LEN].copy_from_slice(&(clock.echo & Clock::MOVES).to_be_bytes());
+}
+
+/// Returns true if a 24-bit wire `ack` ([`write_header`]) acknowledges
+/// `counter` (using modular half-range comparison, assuming fewer than 2^23
+/// packets in flight).
+#[inline]
+pub fn acks(ack: u32, counter: u64) -> bool {
+    ack.wrapping_sub(counter as u32 + 1) & ACK_MASK < 1 << (8 * ACK_LEN - 1)
+}
+
+/// Derives a node's index-masking key from its static public key. Senders
+/// always have the receiver's static key in IK handshakes, and the receiver
+/// can unmask incoming indices before identifying the session. Knowing this
+/// key reveals only the session index.
+pub fn index_key(static_public: &[u8]) -> HpKey {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"clawbula index mask");
+    ctx.update(static_public);
+    HpKey::new(ctx.finish().as_ref()[..16].try_into().expect("16 bytes"))
+}
+
+/// Minimum datagram length that contains both an index and its 16-byte mask sample.
+pub const INDEX_MASKED_MIN: usize = HEADER_LEN + HP_SAMPLE_LEN;
+const _: () = assert!(MIN_SESSION_PACKET >= INDEX_MASKED_MIN);
+
+/// Computes the 4-byte index mask from `buf[16..32]` (the same sample window
+/// as header protection, under a distinct key). Each datagram has a unique
+/// sample (session ciphertext or message 2 ephemeral key), and the sample
+/// does not overlap the bytes modified by header protection.
+#[inline]
+fn index_mask(key: &HpKey, buf: &[u8]) -> Option<u32> {
+    let s = buf.get(HEADER_LEN..INDEX_MASKED_MIN)?;
+    let m = key.mask(s.try_into().expect("16-byte sample"));
+    Some(u32::from_be_bytes([m[0], m[1], m[2], m[3]]))
+}
+
+/// Masks the 4-byte index in place using the receiver's index key once the
+/// sample bytes (`buf[16..32]`) are finalized.
+///
+/// Panics if `buf.len() < INDEX_MASKED_MIN`.
+#[inline]
+pub fn mask_index(key: &HpKey, buf: &mut [u8]) {
+    let idx = unmasked_index(key, buf).expect("a datagram with an index");
+    put_index(buf, idx);
+}
+
+/// Computes the unmasked index from `buf` without mutating it, returning `None`
+/// if `buf.len() < INDEX_MASKED_MIN`.
+#[inline]
+pub fn unmasked_index(key: &HpKey, buf: &[u8]) -> Option<u32> {
+    Some(index(buf)? ^ index_mask(key, buf)?)
+}
+
+#[inline]
+pub fn put_index(buf: &mut [u8], index: u32) {
+    buf[..INDEX_LEN].copy_from_slice(&index.to_be_bytes());
+}
+
+/// Reads the first 4 bytes of `buf` as a big-endian `u32`.
+#[inline]
+pub fn index(buf: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(buf.get(..INDEX_LEN)?.try_into().ok()?))
+}
+
+#[inline]
+fn sample(buf: &[u8]) -> &[u8; HP_SAMPLE_LEN] {
+    buf[HEADER_LEN..HEADER_LEN + HP_SAMPLE_LEN]
+        .try_into()
+        .expect("16-byte sample")
+}
+
+/// Applies header protection to an encrypted session packet by XORing
+/// `counter`, `ack`, and `clock` with the mask derived from `buf[16..32]`.
+///
+/// Panics if `buf.len() < HEADER_LEN + HP_SAMPLE_LEN`.
+#[inline]
+pub fn protect(hp: &HpKey, buf: &mut [u8]) {
+    let m = hp.mask(sample(buf));
+    for (b, m) in buf[INDEX_LEN..HEADER_LEN].iter_mut().zip(m) {
+        *b ^= m;
+    }
+}
+
+/// Decoded session header returned by [`unprotect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub counter: u64,
+    pub ack: u32,
+    pub clock: Clock,
+}
+
+/// Removes header protection in place and decodes the session header.
+/// Caller must ensure `buf.len() >= MIN_SESSION_PACKET`.
+#[inline]
+pub fn unprotect(hp: &HpKey, buf: &mut [u8]) -> Header {
+    protect(hp, buf);
+    let be16 = |i: usize| u16::from_be_bytes([buf[i], buf[i + 1]]);
+    let c = INDEX_LEN + COUNTER_LEN;
+    let mut counter = [0u8; 8];
+    counter[8 - COUNTER_LEN..].copy_from_slice(&buf[INDEX_LEN..c]);
+    let a = c + ACK_LEN;
+    let mut ack = [0u8; 4];
+    ack[4 - ACK_LEN..].copy_from_slice(&buf[c..a]);
+    let moves = be16(a);
+    Header {
+        counter: u64::from_be_bytes(counter),
+        ack: u32::from_be_bytes(ack),
+        clock: Clock {
+            moves: moves & Clock::MOVES,
+            echo: be16(a + 2) & Clock::MOVES,
+            follows: moves > Clock::MOVES,
+        },
+    }
+}
+
+pub use clawbula_machines::path::PROBE_TOKEN_LEN;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_kinds_agree() {
+        for b in 0..=u8::MAX {
+            if let Some(k) = Inner::from_byte(b) {
+                let r = k.rule_kind();
+                assert_eq!(r.is_data(), k.is_data(), "{}", k.name());
+                assert_eq!(r.roams(), k.roams(), "{}", k.name());
+            }
+        }
+    }
+
+    #[test]
+    fn inner_types() {
+        for b in 0..=255u8 {
+            let t = Inner::from_byte(b);
+            match b {
+                0x40..=0x4f | 0x60..=0x6f => assert_eq!(t, Some(Inner::Ip)),
+                1..=9 => assert_eq!(t.and_then(Inner::byte), Some(b)),
+                _ => assert_eq!(t, None, "{b:#x} is reserved"),
+            }
+        }
+    }
+
+    #[test]
+    fn frames() {
+        assert_eq!(frame_body(&[1, 0, 2, 9, 9, 7, 7]), Some(&[9u8, 9][..]));
+        assert_eq!(frame_body(&[1, 0, 0]), Some(&[][..]));
+        assert_eq!(frame_body(&[1, 0, 3, 9, 9]), None);
+        assert_eq!(frame_body(&[1, 0]), None);
+        assert_eq!(frame_body(&[]), None);
+    }
+
+    #[test]
+    fn header_protection_roundtrip() {
+        let hp = HpKey::new(&[3; 16]);
+        let mut p = vec![0u8; MIN_SESSION_PACKET];
+        let clock = Clock {
+            moves: Clock::MOVES,
+            echo: 9,
+            follows: true,
+        };
+        write_header(&mut p, 0xdeadbeef, 77, (1 << 24) + 0x0a0b0c, clock);
+        assert_eq!(&p[4..9], &[0, 0, 0, 0, 77], "the counter's 40 bits");
+        assert_eq!(
+            &p[9..12],
+            &[0x0a, 0x0b, 0x0c],
+            "the acknowledgement's low 24"
+        );
+        assert_eq!(&p[12..16], &[0xff, 0xff, 0, 9], "the flag above the moves");
+        for (i, b) in p[HEADER_LEN..].iter_mut().enumerate() {
+            *b = i as u8 * 7;
+        }
+        let clear = p.clone();
+        protect(&hp, &mut p);
+        assert_eq!(&p[..4], &clear[..4], "the index stays");
+        assert_ne!(&p[4..12], &clear[4..12]);
+        assert_ne!(&p[12..16], &clear[12..16]);
+        assert_eq!(&p[16..], &clear[16..]);
+        let h = Header {
+            counter: 77,
+            ack: 0x0a0b0c,
+            clock,
+        };
+        assert_eq!(unprotect(&hp, &mut p), h);
+        assert_eq!(p, clear);
+    }
+
+    #[test]
+    fn index_masking() {
+        let key = index_key(&[7; 32]);
+        let mut a = vec![0u8; MIN_SESSION_PACKET];
+        put_index(&mut a, 0xdeadbeef);
+        a[INDEX_LEN..].fill(1);
+        let mut b = a.clone();
+        b[INDEX_MASKED_MIN - 1] = 2;
+        let clear = a.clone();
+        mask_index(&key, &mut a);
+        mask_index(&key, &mut b);
+        assert_ne!(index(&a), index(&clear));
+        assert_ne!(index(&a), index(&b), "another sample, another mask");
+        assert_eq!(&a[INDEX_LEN..], &clear[INDEX_LEN..]);
+        assert_eq!(unmasked_index(&key, &a), Some(0xdeadbeef));
+        assert_eq!(unmasked_index(&key, &b), Some(0xdeadbeef));
+        assert_ne!(unmasked_index(&index_key(&[8; 32]), &a), Some(0xdeadbeef));
+        assert_eq!(unmasked_index(&key, &a[..INDEX_MASKED_MIN - 1]), None);
+    }
+
+    #[test]
+    fn acknowledgements() {
+        let ack = |newest: u64| (newest + 1) as u32 & ACK_MASK;
+        assert!(acks(ack(5), 5) && acks(ack(9), 5));
+        assert!(!acks(ack(4), 5), "an older one");
+        assert!(!acks(0, 1), "none");
+        let far = 3 << 30;
+        assert!(acks(ack(far), far) && acks(ack(far + 100), far));
+        assert!(!acks(ack(far - 100), far));
+        assert!(acks(ack(far + (1 << 22)), far), "a quarter of the range on");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(HEADER_LEN, 16);
+        assert_eq!(MIN_SESSION_PACKET, 33);
+        assert_eq!(MSG1_BASE, 128);
+        assert_eq!(MSG2_BASE, 60);
+        assert!(!is_msg1_len(MSG1_MIN - 1));
+        assert!(is_msg1_len(MSG1_MIN) && is_msg1_len(MSG1_MAX));
+        assert!(!is_msg1_len(MSG1_MAX + 1));
+    }
+}

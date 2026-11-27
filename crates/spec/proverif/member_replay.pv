@@ -1,0 +1,15 @@
+(* Per-boot message 1 replay resistance against a malicious member:
+   within a single boot `gen`, B creates at most one session per message
+   1 from A. Expected to be unprovable in ProVerif because it cannot use
+   a restriction to equate two events, and responder fresh names placed
+   before input are shared across sessions in its abstraction. *)
+
+(* Per-boot stamp uniqueness: each (initiator key, stamp) is accepted at most once per boot. *)
+restriction gen: bitstring, k: G, t: stamp, o1: bitstring, o2: bitstring;
+  event(Accept(gen, k, t, o1)) && event(Accept(gen, k, t, o2)) ==> o1 = o2.
+
+(* expect: unprovable *)
+query gen: bitstring, Ei: G, i: time, j: time;
+  event(AcceptE(gen, aB, aA, Ei))@i && event(AcceptE(gen, aB, aA, Ei))@j ==> i = j.
+
+process FixedMemberWorld(false, false, false, false, false)

@@ -1,0 +1,6 @@
+Package: clawbula
+Architecture: aarch64_cortex-a53
+Depends: kmod-tun
+Section: net
+License: MIT
+Description: clawbula overlay VPN: the netifd protocol clawbula, an interface per node

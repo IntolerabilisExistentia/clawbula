@@ -1,0 +1,38 @@
+'use strict';
+
+import { lsdir, popen } from 'fs';
+
+const RUN_DIR = '/run/clawbula';
+
+function shellquote(s) {
+	return `'${replace(s, "'", "'\\''")}'`;
+}
+
+const methods = {
+	// The status of every node with a control socket, by tun device (the
+	// interface's name).
+	getInstances: {
+		call: function() {
+			const out = {};
+
+			for (let name in lsdir(RUN_DIR) ?? []) {
+				if (!match(name, /\.sock$/))
+					continue;
+
+				const p = popen(`/usr/bin/clawbula status --json --socket ${shellquote(RUN_DIR + '/' + name)} 2>/dev/null`);
+				const text = p?.read('all');
+				p?.close();
+
+				let st;
+				try { st = json(text); } catch (e) { continue; }
+
+				if (type(st) == 'object')
+					out[st.device ?? substr(name, 0, -5)] = st;
+			}
+
+			return out;
+		}
+	}
+};
+
+return { 'luci.clawbula': methods };

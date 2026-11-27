@@ -1,0 +1,49 @@
+(* Handshake security against a network outsider (no network key, no
+   certificate, no member private keys; certificates and public static keys
+   are published). Certificate requests are verified in cert_outsider.pv. *)
+
+(* Per-boot stamp uniqueness: each (initiator key, stamp) is accepted at most once per boot. *)
+restriction gen: bitstring, k: G, t: stamp, o1: bitstring, o2: bitstring;
+  event(Accept(gen, k, t, o1)) && event(Accept(gen, k, t, o2)) ==> o1 = o2.
+
+(* A responder answers message 1 only if a member created it. *)
+(* expect: true *)
+query b: addr, a: addr, b2: addr, Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring,
+      t: stamp, r: bitstring, cd: bitstring;
+  event(RespSent(b, a, Sb, Si, Ei, Er, r2, c2)) ==> event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)).
+
+(* A responder re-emits message 2 only for a message 1 created by a member. *)
+(* expect: true *)
+query b: addr, a: addr, b2: addr, Si: G, Sb: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(Resent(b, Ei)) ==> event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)).
+
+(* Duplicate message 1s are re-answered while awaiting confirmation (Message1::Again). *)
+(* expect: false *)
+query b: addr, a: addr, b2: addr, Si: G, Sb: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  inj-event(Resent(b, Ei)) ==> inj-event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)).
+
+(* The initiator sends its confirming packet only for a message 2 created by its peer. *)
+(* expect: true *)
+query a: addr, b: addr, Si: G, rs: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(InitDone(a, b, Si, rs, Ei, Er, r2, c2)) ==> event(RespSent(b, a, rs, Si, Ei, Er, r2, c2)).
+
+(* A restarted responder has an empty replay table and accepts a replayed
+   message 1 across boots (bounded only by the clock window in the code). *)
+(* expect: false *)
+query gen1: bitstring, gen2: bitstring, b: addr, a: addr, Ei: G;
+  event(AcceptE(gen1, b, a, Ei)) && event(AcceptE(gen2, b, a, Ei)) ==> gen1 = gen2.
+
+(* Injective message 1 correspondence fails due to cross-boot replay above. *)
+(* expect: false *)
+query b: addr, a: addr, b2: addr, Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  inj-event(RespAccept(b, a, Sb, Si, Ei, t, r, cd)) ==> inj-event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)).
+
+(* Session key and candidate secrecy against an outsider. *)
+(* expect: true *)
+query a: addr, b: addr, ki: key;
+  event(InitKey(a, b, ki)) && attacker(ki) ==> false.
+(* expect: true *)
+query a: addr, b: addr, Si: G, rs: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(InitSent(a, b, Si, rs, Ei, t, r, cd)) && attacker(cd) ==> false.
+
+process OutsiderWorld(true, false)

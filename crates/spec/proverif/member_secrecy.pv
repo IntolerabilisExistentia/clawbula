@@ -1,0 +1,14 @@
+(* Session key secrecy against a malicious member with arbitrary static
+   key compromise: A's initiator key stays secret unless B is
+   compromised, and B's responder key stays secret unless A is
+   compromised (leaking one's own static key does not expose the session
+   key). *)
+
+(* expect: true *)
+query ki: key;
+  event(InitKey(aA, aB, ki)) && attacker(ki) ==> event(Comp(aB)).
+(* expect: true *)
+query ki: key;
+  event(RespKey(aB, aA, ki)) && attacker(ki) ==> event(Comp(aA)).
+
+process FixedMemberWorld(false, false, true, true, false)

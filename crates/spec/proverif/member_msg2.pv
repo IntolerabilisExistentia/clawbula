@@ -1,0 +1,10 @@
+(* Initiator authentication of message 2 against a malicious member: A
+   completes with B only if B answered A's message 1 with the same role
+   and candidates, even if A's static key leaked. *)
+
+(* expect: true *)
+query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
+  event(InitDone(aA, aB, Si, Sb, Ei, Er, r2, c2)) ==>
+    event(RespSent(aB, aA, Sb, Si, Ei, Er, r2, c2)).
+
+process FixedMemberWorld(false, false, true, false, false)

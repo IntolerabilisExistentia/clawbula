@@ -1,0 +1,19 @@
+[package]
+name = "clawbula-net"
+description = "The tunnel: TUN device, UDP sockets, routes and the threads that drive a clawbula node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clawbula-core.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

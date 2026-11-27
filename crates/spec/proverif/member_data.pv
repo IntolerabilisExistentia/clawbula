@@ -1,0 +1,11 @@
+(* Transport data secrecy in both directions between A and B against a
+   malicious member when neither static key is compromised. *)
+
+(* expect: true *)
+query d: bitstring;
+  event(Data(aA, aB, d)) && attacker(d) ==> false.
+(* expect: true *)
+query d: bitstring;
+  event(Data(aB, aA, d)) && attacker(d) ==> false.
+
+process FixedMemberWorld(false, true, false, false, false)

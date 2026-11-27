@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+# Creates the clawbula user, /etc/clawbula (0750 root:clawbula) and
+# reloads systemd.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+	systemd-sysusers clawbula.conf || true
+fi
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+	systemd-tmpfiles --create clawbula.conf || true
+fi
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi

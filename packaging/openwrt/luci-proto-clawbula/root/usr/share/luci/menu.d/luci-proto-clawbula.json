@@ -1,0 +1,14 @@
+{
+	"admin/status/clawbula": {
+		"title": "clawbula",
+		"order": 93,
+		"action": {
+			"type": "view",
+			"path": "clawbula/status"
+		},
+		"depends": {
+			"acl": [ "luci-proto-clawbula" ],
+			"uci": { "network": true }
+		}
+	}
+}

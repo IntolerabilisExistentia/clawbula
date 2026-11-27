@@ -1,0 +1,12 @@
+(* Key compromise impersonation on message 1 (member_msg1.pv without
+   excluding Comp(b)): if b's static key leaks, an attacker can forge
+   message 1 as a, as in any Noise IK handshake. The session still never
+   confirms (member_confirm.pv) and session keys stay secret
+   (member_secrecy.pv). *)
+
+(* expect: false *)
+query b: addr, a: addr, b2: addr, Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(RespAccept(b, a, Sb, Si, Ei, t, r, cd)) ==>
+    event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)) || event(Comp(a)) || event(Bad(a)).
+
+process MemberWorld(false, false)

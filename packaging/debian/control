@@ -1,0 +1,8 @@
+Package: clawbula
+Architecture: amd64
+Maintainer: mrsobakin <68982655+mrsobakin@users.noreply.github.com>
+Section: net
+Priority: optional
+Description: Overlay VPN node
+ clawbula connects hosts carrying certificates from your CA over direct,
+ end-to-end encrypted UDP tunnels. One static binary, no dependencies.

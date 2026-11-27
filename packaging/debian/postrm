@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# Forgets the removed clawbula@.service.
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi

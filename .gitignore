@@ -1,0 +1,13 @@
+/target
+**.crt
+**.key
+**.pem
+**.pub
+__pycache__/
+
+# Release signing key
+*.jks
+
+# Build outputs of cargo xtask
+/android/app/src/main/jniLibs/
+/dist/

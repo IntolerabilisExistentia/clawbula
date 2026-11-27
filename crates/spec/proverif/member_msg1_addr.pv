@@ -1,0 +1,12 @@
+(* Like member_msg1.pv, but also requiring that initiator a intended
+   address b rather than only b's key. Fails because the CA can certify
+   b's key for an attacker address: b accepts message 1, but a rejects
+   b's message 2 because the certificate address mismatches, so the
+   session never confirms (see member_confirm.pv). *)
+
+(* expect: false *)
+query b: addr, a: addr, Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(RespAccept(b, a, Sb, Si, Ei, t, r, cd)) ==>
+    event(InitSent(a, b, Si, Sb, Ei, t, r, cd)) || event(Comp(a)) || event(Bad(a)) || event(Comp(b)).
+
+process MemberWorld(false, false)

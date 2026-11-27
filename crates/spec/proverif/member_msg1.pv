@@ -1,0 +1,11 @@
+(* Responder authentication of message 1 against a malicious member: b
+   accepts message 1 as from a only if a sent it to b's key with the
+   same stamp, role, and candidates, unless a or b is compromised (see
+   member_msg1_kci.pv for KCI on b). *)
+
+(* expect: true *)
+query b: addr, a: addr, b2: addr, Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
+  event(RespAccept(b, a, Sb, Si, Ei, t, r, cd)) ==>
+    event(InitSent(a, b2, Si, Sb, Ei, t, r, cd)) || event(Comp(a)) || event(Bad(a)) || event(Comp(b)).
+
+process MemberWorld(false, false)

@@ -1,0 +1,9 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+# An upgrade: the interfaces start again with the new binary. netifd reads
+# a new protocol handler only when it starts, so a first install needs
+# `/etc/init.d/network restart` (left to the user: it cuts the router off).
+for iface in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.proto='clawbula'$/\1/p"); do
+	ifup "$iface"
+done
+exit 0

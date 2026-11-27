@@ -1,0 +1,25 @@
+(* Identity hiding against an outsider. A and B handshake with each
+   other and exchange certificate requests directly; their certificates
+   and static keys are not published. Models term secrecy (offline
+   dictionary guessing against a known candidate key is not covered). *)
+
+(* expect: true *)
+query attacker(dh(g, sA)).
+(* expect: true *)
+query attacker(dh(g, sB)).
+(* expect: true *)
+query attacker(sign(cask, (aA, dh(g, sA)))).
+(* expect: true *)
+query attacker(sign(cask, (aB, dh(g, sB)))).
+
+process
+  out(c, spk(cask));
+  let SA = dh(g, sA) in let SB = dh(g, sB) in
+  let sigA = sign(cask, (aA, SA)) in let sigB = sign(cask, (aB, SB)) in
+  (  (! InitiatorTo(true, aA, sA, sigA, aB, SB, sigB))
+   | (! InitiatorTo(true, aB, sB, sigB, aA, SA, sigA))
+   | (! new gen: bitstring; ! Responder(true, true, true, gen, aA, sA, sigA))
+   | (! new gen: bitstring; ! Responder(true, true, true, gen, aB, sB, sigB))
+   | (! CertAnswer(aA, SA, sigA)) | (! CertAnswer(aB, SB, sigB))
+   | (! Requester(aA)) | (! Requester(aB))
+  )

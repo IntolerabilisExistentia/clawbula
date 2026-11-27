@@ -1,0 +1,11 @@
+(* Forward secrecy against a malicious member: both static keys leak in
+   phase 1 after handshakes complete, while session keys remain secret. *)
+
+(* expect: true *)
+query ki: key;
+  event(InitKey(aA, aB, ki)) && attacker(ki) ==> false.
+(* expect: true *)
+query ki: key;
+  event(RespKey(aB, aA, ki)) && attacker(ki) ==> false.
+
+process FixedMemberWorld(false, false, true, true, true)
