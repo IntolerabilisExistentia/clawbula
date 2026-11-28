@@ -55,6 +55,7 @@ impl<const N: usize> Recent<N> {
         debug_assert!(!self.is_full(), "no room for another time");
         // Scan all slots directly rather than writing through a searched
         // reference (keeps Kani/CBMC formulas small; see `list`).
+        #[allow(clippy::needless_range_loop)]
         for k in 0..N {
             if self.0[k].is_none() {
                 self.0[k] = Some(t);

@@ -143,6 +143,9 @@ EOF
 	# The throw routes follow the main table. Strict reverse path filtering
 	# (which drops the replies to a's UDP) on eth0, a's default route
 	# interface, meanwhile: the route check after the new LAN warns.
+	# Clear `all.rp_filter` first because Linux takes max(all, iface) and
+	# Ubuntu defaults `all.rp_filter` to 2 (loose), which would mask 1.
+	nsx a sysctl -qw net.ipv4.conf.all.rp_filter=0 || fail "all.rp_filter in a"
 	nsx a sysctl -qw net.ipv4.conf.eth0.rp_filter=1 || fail "rp_filter in a"
 	addr_add a eth1 192.168.88.1/24
 	check "a new LAN gets its throw route within 5s" wait_until 5 \
