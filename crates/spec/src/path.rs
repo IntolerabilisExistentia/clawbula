@@ -397,9 +397,6 @@ pub trait Kept {
     /// Checks all stored addresses are < 32.
     #[cfg(any(kani, feature = "check"))]
     fn addrs(&self) -> bool;
-    /// Checks [`Kept::kept`] and bounds every address bitset to at most 3 elements.
-    #[cfg(any(kani, feature = "check"))]
-    fn small(&self) -> bool;
     /// Checks [`Kept::addrs`] and that any active challenge targets a direct
     /// remote with `tries <= PROBE_TRIES`.
     #[cfg(any(kani, feature = "check"))]
@@ -427,16 +424,6 @@ impl Kept for Path {
         a.is_none_or(|a| a < 32)
             && b.is_none_or(|b| b < 32)
             && !matches!(self.remote(), Remote::Direct(a) if a >= 32)
-    }
-
-    #[cfg(any(kani, feature = "check"))]
-    fn small(&self) -> bool {
-        // Bound only the sets that `PeerPath<Model>` actually iterates over;
-        // non-iterated sets (`failing`, `retry`, `second`, `third`, `after`,
-        // `renewed`, `seen`) are queried only by bit-test and stay unconstrained.
-        let (t, q) = (self.paths(), self.probes());
-        let sets = [self.peer(), t.proofs, t.reflexive, q.probing];
-        sets.iter().all(|s| s.count_ones() <= 3) && self.kept()
     }
 
     #[cfg(any(kani, feature = "check"))]
