@@ -1,12 +1,79 @@
 //! Kani proofs for local state-machine rules (`cargo xtask spec`).
 //! Path machine step proofs live in `path::proofs`.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::time::Duration;
 
 use crate::Instant;
 use crate::isolation::{Level, shares_candidates, takes};
-use crate::path::{Clock, Gates, Remote};
-use crate::tunnel::{Message1, message1};
+use crate::path::{Class, Clock, Gates, Key, RELAY_KEY, Remote, is_v6, usable_candidate};
+use crate::tunnel::{
+    Action as TunnelAction, Built, Env as TunnelEnv, Event as TunnelEvent, Message1, Order, Timing,
+    Tunnel, View as TunnelView, message1,
+};
+use crate::types::{Now, Out, Test};
+
+struct IdleView;
+
+impl TunnelView<Test> for IdleView {
+    fn index(&self, s: &u32) -> u32 {
+        *s
+    }
+    fn initiator(&self, _s: &u32) -> bool {
+        false
+    }
+    fn created(&self, _s: &u32) -> Instant {
+        Instant::from_nanos(0)
+    }
+    fn last_rx(&self, _s: &u32) -> Option<Instant> {
+        None
+    }
+    fn expires(&self, _s: &u32) -> Option<Instant> {
+        None
+    }
+    fn spent(&self, _s: &u32) -> bool {
+        false
+    }
+    fn invalid(&self, _s: &u32) -> Option<&'static str> {
+        None
+    }
+    fn counter_rekey(&self, _s: &u32) -> bool {
+        false
+    }
+    fn dead_since(&self) -> Option<Instant> {
+        None
+    }
+    fn keepalive_since(&self) -> Option<Instant> {
+        None
+    }
+    fn last_tx(&self) -> Option<Instant> {
+        None
+    }
+    fn last_peer_rx(&self) -> Option<Instant> {
+        None
+    }
+}
+
+struct FixedEnv;
+
+impl TunnelEnv for FixedEnv {
+    fn jitter(&mut self, d: Duration, _frac: f64) -> Duration {
+        d
+    }
+}
+
+#[derive(Default)]
+struct ShutWatch {
+    shut: Option<u32>,
+}
+
+impl Out<TunnelAction<Test>> for ShutWatch {
+    fn push(&mut self, a: TunnelAction<Test>) {
+        if let TunnelAction::Shut(i) = a {
+            self.shut = Some(i);
+        }
+    }
+}
 
 /// Verifies message 1 classification: duplicates resend message 2 only while
 /// waiting, and a new session is created only for non-duplicates not beaten by
@@ -18,6 +85,139 @@ fn message1_verdict() {
     assert_eq!(v == Message1::Again, copy && waiting);
     assert_eq!(v == Message1::Answer, !copy && !ours_wins);
     assert!(v != Message1::Crossed || ours_wins);
+}
+
+/// Verifies crossing-handshake complementarity directly on two [`Tunnel`]s:
+/// for any two peers with distinct static public keys and open rounds,
+/// `Tunnel::answers` gives strictly complementary verdicts, a peer without an
+/// open round always answers, and accepting the winner's handshake (`Answered`)
+/// shuts the loser's open round.
+#[kani::proof]
+fn handshake_crossing_order() {
+    let k1: [u8; 32] = kani::any();
+    let k2: [u8; 32] = kani::any();
+    kani::assume(k1 != k2);
+    let o1 = Order {
+        time: kani::any(),
+        initiator: k1,
+    };
+    let o2 = Order {
+        time: kani::any(),
+        initiator: k2,
+    };
+
+    let timing = Timing::new(Duration::from_secs(1), 3);
+    let mut t1 = Tunnel::<Test>::new(timing);
+    let mut t2 = Tunnel::<Test>::new(timing);
+    let mut c = Now(Instant::from_nanos(0));
+    let mut env = FixedEnv;
+    let v = IdleView;
+    let mut sink = ShutWatch::default();
+
+    // Without an open round, a tunnel always answers an incoming handshake.
+    assert!(t1.answers(o2, &v));
+
+    // Both peers open crossing rounds with symbolic orders `o1` and `o2`.
+    t1.handle(&mut c, TunnelEvent::Want, &v, &mut env, &mut sink);
+    t1.handle(
+        &mut c,
+        TunnelEvent::Built {
+            tries: 1,
+            round: Some(Built {
+                index: 10,
+                order: Some(o1),
+                payload: (),
+            }),
+        },
+        &v,
+        &mut env,
+        &mut sink,
+    );
+    t2.handle(&mut c, TunnelEvent::Want, &v, &mut env, &mut sink);
+    t2.handle(
+        &mut c,
+        TunnelEvent::Built {
+            tries: 1,
+            round: Some(Built {
+                index: 20,
+                order: Some(o2),
+                payload: (),
+            }),
+        },
+        &v,
+        &mut env,
+        &mut sink,
+    );
+
+    let a1 = t1.answers(o2, &v);
+    let a2 = t2.answers(o1, &v);
+    assert_ne!(a1, a2, "crossing tunnels must give complementary verdicts");
+
+    // The losing side shuts its open round when it answers the winner's msg1.
+    let mut watch = ShutWatch::default();
+    if a1 {
+        t1.handle(&mut c, TunnelEvent::Answered(1), &v, &mut env, &mut watch);
+        assert_eq!(watch.shut, Some(10), "loser shuts its open round");
+        assert!(t1.open_round().is_none());
+    } else {
+        t2.handle(&mut c, TunnelEvent::Answered(2), &v, &mut env, &mut watch);
+        assert_eq!(watch.shut, Some(20), "loser shuts its open round");
+        assert!(t2.open_round().is_none());
+    }
+
+    kani::cover!(
+        o1.time == o2.time && a1,
+        "same-timestamp tie-break (peer 1 yields)"
+    );
+    kani::cover!(
+        o1.time > o2.time && a2,
+        "later timestamp wins (peer 2 yields)"
+    );
+}
+
+/// Verifies path class encoding, ranking key order, `is_v6`, and
+/// `usable_candidate` address filtering across all IPv4 and IPv6 addresses.
+#[kani::proof]
+fn path_keys_and_candidates() {
+    let c: Class = kani::any();
+    assert_eq!(Class::from_byte(c.byte()), Some(c));
+    let b: u8 = kani::any();
+    assert_eq!(Class::from_byte(b).is_some(), b <= 3);
+
+    let v6: bool = kani::any();
+    if c != Class::Relay {
+        assert!(Key(c, v6) > RELAY_KEY, "direct paths outrank relay");
+    }
+    assert!(Key(c, true) > Key(c, false), "IPv6 preferred within class");
+    assert!(Key(Class::OnLink, false) > Key(Class::Private, true));
+    assert!(Key(Class::Private, false) > Key(Class::Public, true));
+    assert!(Key(Class::Public, false) > RELAY_KEY);
+
+    let ip = if kani::any() {
+        IpAddr::V4(Ipv4Addr::from(kani::any::<u32>()))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(kani::any::<u128>()))
+    };
+    let sa = SocketAddr::new(ip, kani::any());
+    assert_eq!(is_v6(sa), ip.to_canonical().is_ipv6());
+    assert_eq!(usable_candidate(ip), usable_candidate(ip.to_canonical()));
+    if usable_candidate(ip) {
+        let c = ip.to_canonical();
+        assert!(!c.is_loopback());
+        assert!(!c.is_multicast());
+        assert!(!c.is_unspecified());
+        match c {
+            IpAddr::V4(v4) => {
+                assert!(!v4.is_link_local());
+                assert!(!v4.is_broadcast());
+            }
+            IpAddr::V6(v6) => {
+                assert!(!v6.is_unicast_link_local());
+            }
+        }
+    }
+    kani::cover!(usable_candidate(ip) && is_v6(sa), "usable v6");
+    kani::cover!(!usable_candidate(ip), "unusable candidate");
 }
 
 /// Verifies isolation policy invariants across all levels.

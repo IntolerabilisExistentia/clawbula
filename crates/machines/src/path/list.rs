@@ -147,16 +147,20 @@ mod fixed {
         }
 
         /// Stable bubble sort (matches `sort_by_key`'s stability guarantee).
+        /// Uses concrete `0..N` bounds and `Option::take` swaps so CBMC avoids
+        /// symbolic slice indexing and `ptr::swap_nonoverlapping`.
         fn sort_by_gt(&mut self, mut gt: impl FnMut(&T, &T) -> bool) {
-            let n = self.len();
-            for i in 0..n {
-                for j in 0..n - 1 - i {
+            for i in 0..N {
+                for j in 0..N - 1 - i {
                     let swap = match (&self.0[j], &self.0[j + 1]) {
                         (Some(a), Some(b)) => gt(a, b),
                         _ => false,
                     };
                     if swap {
-                        self.0.swap(j, j + 1);
+                        let a = self.0[j].take();
+                        let b = self.0[j + 1].take();
+                        self.0[j] = b;
+                        self.0[j + 1] = a;
                     }
                 }
             }

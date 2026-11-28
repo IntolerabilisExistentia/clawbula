@@ -139,6 +139,17 @@ fn probe(to: Addr) -> Probe<Addr> {
 impl PeerPath<Proof> {
     /// Generates an arbitrary bounded [`PeerPath`] state over [`ADDRS`].
     pub fn any_small() -> PeerPath<Proof> {
+        let mut m = Self::any_for_prune();
+        m.limits = Limits {
+            moves: recent(),
+            punches: recent(),
+        };
+        m
+    }
+
+    /// Like [`Self::any_small`] with empty `limits` (unused by `PeerPath::prune`),
+    /// allowing `unwind(4)` instead of `unwind(7)` in `invariants_after_prune`.
+    pub fn any_for_prune() -> PeerPath<Proof> {
         let mut paths = Paths::default();
         for a in ADDRS {
             if kani::any() {
@@ -194,10 +205,7 @@ impl PeerPath<Proof> {
                 moved: kani::any(),
                 change: kani::any(),
             },
-            limits: Limits {
-                moves: recent(),
-                punches: recent(),
-            },
+            limits: Limits::default(),
         }
     }
 }
@@ -255,6 +263,17 @@ impl<T: Types> PeerPath<T> {
     /// Stub for `prune`, which is unreachable in two-address proofs.
     pub(super) fn no_prune(&mut self, _c: &impl Time<T>, _v: &impl View<T>) {
         kani::assert(false, "no prune with so few paths");
+    }
+
+    /// Over-approximation of `trim_reflexives` for `invariants_after_prune`:
+    /// nondeterministically clears `reflexive_at` on any subset of reflexive
+    /// entries, leaving `concern` and all other `PathInfo` fields untouched.
+    pub(super) fn havoc_reflexives(&mut self, _max: usize) {
+        for a in self.discovery.paths.reflexives().iter() {
+            if kani::any() {
+                self.discovery.paths.unreflect(a);
+            }
+        }
     }
 
     pub(super) fn no_climb(

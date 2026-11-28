@@ -298,8 +298,113 @@ step_proof! {
 
 step_proof! {
     fn invariants_after_check() {
-        invariants_kept(|m, c, v, out| m.check(c, v, &mut Fixed, out));
+        let v = World::any();
+        let mut m = PeerPath::any_small();
+        kani::assume(m.broken_invariant().is_none());
+        let had = m.challenge().is_some();
+        let mut out = Actions::new();
+        m.check(&mut Now(arbitrary::time()), &v, &mut Fixed, &mut out);
+        assert!(m.broken_invariant().is_none());
+        kani::cover!(!had && m.challenge().is_some(), "started a challenge");
+        core::mem::forget(out);
     }
+}
+
+/// Verifies `PeerPath::trim_reflexives` only clears `reflexive_at` on a subset
+/// of entries (proving `havoc_reflexives` is an exact over-approximation for
+/// `invariants_after_prune`), leaves `Concern` and all other `PathInfo` fields
+/// untouched, and keeps the most recent reflexive entries when trimming.
+#[kani::proof]
+#[kani::unwind(6)]
+fn invariants_after_trim_reflexives() {
+    let mut m = PeerPath::any_for_prune();
+    let before = m.concern();
+    let before_info = [
+        m.paths().get(&arbitrary::ADDRS[0]),
+        m.paths().get(&arbitrary::ADDRS[1]),
+    ];
+    let r0 = before_info[0].and_then(|p| p.reflexive_at);
+    let r1 = before_info[1].and_then(|p| p.reflexive_at);
+    let max = if kani::any() {
+        1
+    } else {
+        super::MAX_CANDIDATES
+    };
+    m.trim_reflexives(max);
+    assert!(
+        m.concern() == before,
+        "trim_reflexives must not touch concern"
+    );
+    for (i, a) in arbitrary::ADDRS.into_iter().enumerate() {
+        let after = m.paths().get(&a);
+        match (before_info[i], after) {
+            (None, None) => {}
+            (Some(b), Some(p)) => {
+                assert!(p.proven_at == b.proven_at, "proof unchanged");
+                assert!(p.failures == b.failures, "failures unchanged");
+                assert!(p.retry_at == b.retry_at, "retry_at unchanged");
+                assert!(
+                    p.reflexive_at == b.reflexive_at || p.reflexive_at.is_none(),
+                    "reflexive_at may only be cleared"
+                );
+            }
+            _ => panic!("trim_reflexives must not insert or remove path entries"),
+        }
+    }
+    let after_r0 = m
+        .paths()
+        .get(&arbitrary::ADDRS[0])
+        .and_then(|p| p.reflexive_at);
+    let after_r1 = m
+        .paths()
+        .get(&arbitrary::ADDRS[1])
+        .and_then(|p| p.reflexive_at);
+    if max == 1
+        && let (Some(t0), Some(t1)) = (r0, r1)
+    {
+        if t0 > t1 {
+            assert!(after_r0.is_some() && after_r1.is_none());
+        } else if t1 > t0 {
+            assert!(after_r1.is_some() && after_r0.is_none());
+        } else {
+            assert!(after_r0.is_some() ^ after_r1.is_some());
+        }
+    }
+    let trimmed = (r0.is_some() && after_r0.is_none()) || (r1.is_some() && after_r1.is_none());
+    kani::cover!(trimmed, "trimmed an older reflexive entry");
+}
+
+/// Verifies `PeerPath::prune` (stubbed out in `step_proof!` harnesses) leaves
+/// invariant-relevant state (`Concern`) untouched and never evicts fresh
+/// proofs.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(super::PeerPath::capped, super::PeerPath::capped_within)]
+#[kani::stub(super::PeerPath::trim_reflexives, super::PeerPath::havoc_reflexives)]
+fn invariants_after_prune() {
+    let proof_of =
+        |m: &PeerPath, a: Addr| <super::Paths<Addr> as super::Table<Proof>>::proof(m.paths(), a);
+    let v = World::any();
+    let mut m = PeerPath::any_for_prune();
+    let c = Now(arbitrary::time());
+    let before = m.concern();
+    let fresh: [bool; 2] = [
+        proof_of(&m, arbitrary::ADDRS[0])
+            .is_some_and(|t| PeerPath::fresh(&c, arbitrary::ADDRS[0], t)),
+        proof_of(&m, arbitrary::ADDRS[1])
+            .is_some_and(|t| PeerPath::fresh(&c, arbitrary::ADDRS[1], t)),
+    ];
+    m.prune(&c, &v);
+    assert!(m.concern() == before, "prune must not touch concern");
+    for (i, a) in arbitrary::ADDRS.into_iter().enumerate() {
+        if fresh[i] {
+            assert!(
+                proof_of(&m, a).is_some(),
+                "prune must not evict fresh proofs"
+            );
+        }
+    }
+    kani::cover!(fresh[0] || fresh[1], "preserved a fresh proof");
 }
 
 /// Verifies that `Time::room` and `Time::take` enforce exact sliding-window limits.

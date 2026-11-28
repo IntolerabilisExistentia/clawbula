@@ -5,7 +5,6 @@
 //! strictly higher-ranked path. Probes also open NAT mappings after local
 //! network changes and in response to peer punch requests.
 
-use alloc::vec::Vec;
 use core::net::IpAddr;
 use core::net::SocketAddr;
 use core::time::Duration;
@@ -602,22 +601,31 @@ impl<T: Types> PeerPath<T> {
         });
     }
 
-    /// Bounds the path table against spoofed probes and rotating candidates.
-    /// Retains the active remote, fresh proofs, in-flight probes, current
-    /// candidates, and the [`MAX_CANDIDATES`] most recent reflexive sources;
-    /// evicts stale backoff entries for addresses no longer in those sets.
-    pub(super) fn prune(&mut self, c: &impl Time<T>, v: &impl View<T>) {
+    /// Retains at most `max` most-recent reflexive entries.
+    pub(super) fn trim_reflexives(&mut self, max: usize) {
         let paths = &self.discovery.paths;
-        let mut probed_us: Vec<(T::Stamp, T::Addr)> = Vec::new();
+        let mut probed_us: List<(T::Stamp, T::Addr), 2> = List::new();
         for a in paths.reflexives().iter() {
             if let Some(t) = paths.reflexive(a) {
                 probed_us.push((t, a));
             }
         }
-        probed_us.sort_unstable_by(|x, y| y.cmp(x));
-        for (_, a) in probed_us.into_iter().skip(MAX_CANDIDATES) {
-            self.discovery.paths.unreflect(a);
+        if probed_us.len() > max {
+            probed_us.sort_unstable_by(|x, y| y.cmp(x));
+            for (i, (_, a)) in probed_us.items().enumerate() {
+                if i >= max {
+                    self.discovery.paths.unreflect(a);
+                }
+            }
         }
+    }
+
+    /// Bounds the path table against spoofed probes and rotating candidates.
+    /// Retains the active remote, fresh proofs, in-flight probes, current
+    /// candidates, and the [`MAX_CANDIDATES`] most recent reflexive sources;
+    /// evicts stale backoff entries for addresses no longer in those sets.
+    pub(super) fn prune(&mut self, c: &impl Time<T>, v: &impl View<T>) {
+        self.trim_reflexives(MAX_CANDIDATES);
         let mut keep = self.candidates(v);
         if let Some(r) = self.route.remote.addr() {
             keep.insert(r);
