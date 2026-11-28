@@ -239,9 +239,13 @@ impl Node {
     }
 
     /// Handles [`Inner::CertFound`] from a lighthouse: caches the certificate
-    /// if its name covers an active query and passes CA pool verification.
+    /// if its name covers an active query and passes CA pool verification, and
+    /// feeds the verified certificate into [`super::keys::KeyCache`] (excluding
+    /// our own and configured lighthouse addresses) so cold connections to the
+    /// resolved host avoid a separate certificate request.
     pub(crate) fn lookup_found(&self, now: Now, hi: &Session, body: &[u8]) {
-        if !self.settings.load().relays.contains(&hi.vpn_addrs[0]) {
+        let relays = &self.settings.load().relays;
+        if !hi.vpn_addrs.iter().any(|a| relays.contains(a)) {
             inc(&self.stats.rx_invalid);
             return;
         }
@@ -252,16 +256,28 @@ impl Node {
         let Some(name) = host_name(c.name()) else {
             return;
         };
-        let mut l = self.lookups.lock();
-        if !l.asked.keys().any(|a| covers(&name, a)) {
-            return;
-        }
-        match self.pki().ca_pool().verify_certificate(now.unix_secs(), c) {
-            Ok(cc) => {
-                l.keep(now.mono, &name, &cc.certificate);
+        {
+            let l = self.lookups.lock();
+            if !l.asked.keys().any(|a| covers(&name, a)) {
+                return;
             }
+        }
+        let pki = self.pki();
+        let cc = match pki.ca_pool().verify_certificate(now.unix_secs(), c) {
+            Ok(cc) => cc,
             Err(e) => {
                 tracing::debug!(lighthouse = %hi.peer(), %name, error = %e, "certificate lookup answered with a certificate we do not accept");
+                return;
+            }
+        };
+        self.lookups.lock().keep(now.mono, &name, &cc.certificate);
+        let addrs: Vec<IpAddr> = cc.certificate.networks().iter().map(|n| n.addr()).collect();
+        if !addrs.iter().any(|a| pki.is_vpn_addr(*a)) {
+            let mut ctl = self.control.lock();
+            // Never let a DNS lookup answer plant a key for a configured lighthouse.
+            if !ctl.lighthouse.is_any_lighthouse_addr(&addrs) {
+                let peer = std::sync::Arc::new(cc);
+                ctl.hs.keys.offered(&peer, now, None);
             }
         }
     }
@@ -356,5 +372,69 @@ mod tests {
         assert!(sim.node(b).look_up(sim.now, "x.docker.vm1").is_some());
         sim.tick();
         assert_eq!(names(&sim), ["docker.vm1", "vm1"]);
+    }
+
+    #[test]
+    fn cert_found_caches_key_for_cold_handshake() {
+        let mut sim = Sim::new();
+        let ca = Ca::new(sim.now);
+        let (ml, _) = ca.host("lh", &["10.0.0.100/24", "fd00::100/64"], &[], &[]);
+        let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+        let (mb, cert_b) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+        let addr_l = sim.alloc_addr();
+        let lh_v6: IpAddr = "fd00::100".parse().unwrap();
+        let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+        // Configure the lighthouse by its second VPN address (IPv6) to cover dual-stack matching.
+        let yn = node_cfg(&[(lh_v6, addr_l)], &[lh_v6], "");
+        let l = sim.add_node_at("lh", &yl, ml, addr_l);
+        let a = sim.add_node("a", &yn, ma);
+        let b = sim.add_node("b", &yn, mb);
+        sim.tick();
+        assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
+
+        let vb: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(
+            sim.node(a)
+                .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs()))
+                .is_none()
+        );
+        assert!(sim.node(a).look_up(sim.now, "b").is_some());
+        sim.tick();
+
+        let key_b: [u8; 32] = cert_b.public_key().try_into().unwrap();
+        assert_eq!(
+            sim.node(a)
+                .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs())),
+            Some(key_b),
+            "CertFound fed KeyCache"
+        );
+
+        let cert_reqs = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let cr = cert_reqs.clone();
+        sim.drop_fn = Some(Box::new(move |d| {
+            if crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::CertRequest) {
+                cr.set(cr.get() + 1);
+            }
+            false
+        }));
+        assert!(sim.ping_pong(a, b, 1, 2));
+        assert_eq!(cert_reqs.get(), 0, "skipped cert_request RTT");
+
+        // A CertFound claiming a configured lighthouse address must not enter KeyCache.
+        let (_, imp) = ca.host("impostor", &["fd00::100/64"], &[], &[]);
+        let lh_key_before = sim
+            .node(a)
+            .with_control(|c| c.hs.keys.get(lh_v6, sim.now.unix_secs()));
+        sim.node(a)
+            .with_control(|c| c.hs.keys.doubt(lh_v6, sim.now.mono));
+        let hi_l = sim.node(a).hostmap.by_vpn_addr(lh_v6).unwrap();
+        assert!(sim.node(a).look_up(sim.now, "impostor").is_some());
+        sim.node(a).lookup_found(sim.now, &hi_l, &imp.marshal());
+        assert_eq!(
+            sim.node(a)
+                .with_control(|c| c.hs.keys.get(lh_v6, sim.now.unix_secs())),
+            lh_key_before,
+            "CertFound must not overwrite lighthouse key"
+        );
     }
 }

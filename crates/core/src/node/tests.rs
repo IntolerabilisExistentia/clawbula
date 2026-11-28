@@ -1990,3 +1990,201 @@ fn a_private_peer_is_reached_again_after_a_give_up() {
     assert!(sim.ping_pong(b, a, 5, 6), "b reached a");
     assert_eq!(timed_out(&sim, b), 1);
 }
+
+#[test]
+fn reload_blocklist_filters_key_cache_and_sends_no_msg1() {
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, cert_b) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
+    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
+    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
+    let a = sim.add_node_at("a", &ya, ma.clone(), addr_a);
+    let b = sim.add_node_at("b", &yb, mb, addr_b);
+    assert!(sim.ping_pong(a, b, 1, 2));
+
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<Datagram>>> = Default::default();
+    let s = seen.clone();
+    sim.drop_fn = Some(Box::new(move |d| {
+        s.borrow_mut().push(d.clone());
+        false
+    }));
+
+    let fp = cert_b.fingerprint();
+    let cfg = merged(&ya, &format!("[pki]\nblocklist = [\"{fp}\"]\n"));
+    sim.rebuild(a, &cfg, ma).unwrap();
+    sim.advance(Duration::from_secs(1), ms(100));
+
+    let vb = ip("10.0.0.2");
+    assert!(
+        sim.node(a)
+            .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs()))
+            .is_none(),
+        "blocklisted peer evicted from KeyCache on reload"
+    );
+    assert_eq!(
+        sent_kinds(&seen.borrow(), addr_a, addr_b),
+        (0, 0),
+        "no reconnect msg1 or cert_request sent to blocklisted peer on reload"
+    );
+
+    // Outbound TUN traffic still does not leak candidates in msg1 to the blocklisted peer.
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"x"));
+    sim.advance(Duration::from_secs(2), ms(100));
+    let (m1, _cr) = sent_kinds(&seen.borrow(), addr_a, addr_b);
+    assert_eq!(m1, 0, "no msg1 sent to blocklisted peer");
+    assert!(!sim.tunnel(a, b));
+}
+
+#[test]
+fn old_cert_reply_cannot_pin_key_rotation() {
+    let mut sim = Sim::new();
+    let mut ca = Ca::new(sim.now);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb1, cb1) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
+    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
+    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
+    let a = sim.add_node_at("a", &ya, ma, addr_a);
+    let b = sim.add_node_at("b", &yb, mb1, addr_b);
+    assert!(sim.ping_pong(a, b, 1, 2));
+
+    // Rotate b to a strictly newer certificate (`not_before` > cb1's).
+    ca.not_before = sim.now.unix_secs() - 10;
+    let (mb2, cb2) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    assert!(cb2.not_before() > cb1.not_before());
+    sim.nodes[b].material = mb2;
+    sim.restart(b);
+    sim.advance(Duration::from_secs(200), Duration::from_secs(1));
+
+    // First attempt with cached old key times out and marks it doubted.
+    let vb = ip("10.0.0.2");
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 1, 2, b"x"));
+    sim.advance(Duration::from_secs(7), ms(100));
+    assert!(sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
+
+    // An attacker sharing the network PSK races a forged cert_reply carrying the
+    // old (unexpired) cert ahead of b's genuine reply.
+    let psk = sim.node(a).pki.load().credential.psks.primary().clone();
+    let old_der = cb1.marshal();
+    let attacker_addr = sim.alloc_addr();
+    let forged_replies: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> = Default::default();
+    let held_from_b: std::rc::Rc<std::cell::RefCell<Vec<Datagram>>> = Default::default();
+    let (fr, hb) = (forged_replies.clone(), held_from_b.clone());
+    sim.drop_fn = Some(Box::new(move |d| {
+        if d.src == addr_a
+            && d.dst == addr_b
+            && crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::CertRequest)
+            && let Some(rep) = crate::handshake::cert_request::reply(&psk, &d.data, &old_der)
+        {
+            fr.borrow_mut().push(rep);
+        }
+        if d.src == addr_b && d.dst == addr_a {
+            hb.borrow_mut().push(d.clone());
+            return true;
+        }
+        false
+    }));
+
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"y"));
+    assert!(
+        !forged_replies.borrow().is_empty() && !held_from_b.borrow().is_empty(),
+        "both forged and genuine replies exist"
+    );
+    // Deliver the attacker's forged old-cert reply first, before b's genuine reply!
+    for rep in forged_replies.borrow_mut().drain(..) {
+        let mut buf = rep;
+        let now = sim.now;
+        let na = &mut sim.nodes[a];
+        na.worker
+            .handle_udp(now, attacker_addr, &mut buf, &mut na.out);
+    }
+    assert!(
+        sim.node(a).with_control(|c| c.hs.keys.doubted(vb)),
+        "forged old-cert reply must not clear doubt"
+    );
+    // Now deliver b's delayed genuine reply and clear the filter.
+    sim.drop_fn = None;
+    for d in held_from_b.borrow_mut().drain(..) {
+        sim.queue.push_back(d);
+    }
+    sim.run();
+    sim.advance(Duration::from_secs(2), ms(100));
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 5, 6));
+    let key2: [u8; 32] = cb2.public_key().try_into().unwrap();
+    assert_eq!(
+        sim.node(a)
+            .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs())),
+        Some(key2)
+    );
+    assert!(!sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
+}
+
+#[test]
+fn large_cert_responder_handshakes_via_retry_escalation() {
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    // Build a responder certificate whose handshake encoding exceeds MSG1_TARGET_MAX - MSG2_BASE
+    // (1040 B) so try 1 (400..=1100) can NEVER fit its msg2 or cert_reply, yet remains legal.
+    let groups: Vec<String> = (0..40)
+        .map(|i| format!("group-name-{i:02}-padding"))
+        .collect();
+    let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    let (mb, cb) = ca.host("b", &["10.0.0.2/24"], &[], &group_refs);
+    let hs_len = cb.marshal_for_handshakes().len();
+    assert!(
+        hs_len > crate::obfs::MSG1_TARGET_MAX - crate::wire::MSG2_BASE
+            && hs_len <= crate::wire::MAX_HANDSHAKE_CERT,
+        "hs_len = {hs_len}"
+    );
+    let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
+    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
+    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
+    let a = sim.add_node_at("a", &ya, ma, addr_a);
+    let b = sim.add_node_at("b", &yb, mb, addr_b);
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"big"));
+    sim.advance(Duration::from_secs(5), ms(100));
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+}
+
+#[test]
+fn dual_stack_lighthouse_records_reflexive_and_holds_relay() {
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ml, _) = ca.host("lh", &["10.0.0.100/24", "fd00::100/64"], &[], &[]);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let addr_l = sim.alloc_addr();
+    let lh_v6 = ip("fd00::100");
+    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    // Clients configure the lighthouse by its secondary (IPv6) address.
+    let yn = node_cfg(&[(lh_v6, addr_l)], &[lh_v6], "");
+    let l = sim.add_node_at("lh", &yl, ml, addr_l);
+    let a = sim.add_node("a", &yn, ma);
+    let b = sim.add_node("b", &yn, mb);
+    let nat_a = sim.add_nat(a, Duration::from_secs(60));
+    sim.tick();
+    assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
+
+    // A must have recorded its NAT-mapped reflexive address from L's TestReply.
+    let cands = sim.node(a).with_control(|c| c.lighthouse.own_candidates());
+    assert!(
+        cands.contains(&nat_a),
+        "reflexive {nat_a} missing from {cands:?}"
+    );
+
+    // Establish A <-> B through the relay, then verify a RelayControl unreachable
+    // notice from L holds back `lh_v6` (not ignored due to v4/v6 mismatch).
+    assert!(sim.ping_pong(a, b, 1, 2));
+    let hi_b = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
+    let hi_l = sim.node(a).hostmap.by_vpn_addr(lh_v6).unwrap();
+    assert_eq!(hi_b.relay_state.relay_addrs(), vec![lh_v6]);
+    let notice = crate::codec::encode_relay_control(ip("10.0.0.2"));
+    let held = sim.with_node(a, |n, now, out| {
+        n.with_control(|c| n.handle_control_msg(c, now, &hi_l, &notice, out));
+        hi_b.relay_state.load().held_until(lh_v6).is_some()
+    });
+    assert!(held, "relay held back after unreachable notice");
+}

@@ -886,23 +886,38 @@ impl Node {
         self.hostmap.primaries().len()
     }
 
-    /// Copies learned keys, the replay table, the monotonic handshake timestamp,
-    /// and active peers from `old` prior to a reload swap. Inherited peers are
-    /// re-handshaked on the first timeout so tunnels migrate immediately.
-    pub fn inherit(&self, old: &Node) {
-        self.hs_time
-            .fetch_max(old.hs_time.load(Ordering::Relaxed), Ordering::Relaxed);
+    /// Copies learned keys still trusted by our CA pool, the replay table, the
+    /// monotonic handshake timestamp, and active peers from `old` prior to a
+    /// reload swap. Inherited peers are re-handshaked on the first timeout so
+    /// tunnels migrate immediately.
+    pub fn inherit(&self, old: &Node, now: Now) {
+        let old_time = old.hs_time.load(Ordering::Relaxed);
+        if old_time.saturating_sub(now.unix_nanos) <= MAX_CLOCK_SKEW.as_nanos() as u64 {
+            self.hs_time.fetch_max(old_time, Ordering::Relaxed);
+        }
         let (keys, replay) = {
             let c = old.control.lock();
             (c.hs.keys.clone(), c.hs.replay.clone())
         };
+        let pki = self.pki.load();
+        let pool = pki.state.ca_pool();
+        let now_secs = now.unix_secs();
+        let trusted = |cert: &conn_state::Peer| {
+            !cert
+                .certificate
+                .networks()
+                .iter()
+                .any(|n| pki.state.is_vpn_addr(n.addr()))
+                && pool.verify_cached_certificate(now_secs, cert).is_ok()
+        };
         let mut c = self.control.lock();
-        c.hs.keys.inherit(&keys);
+        c.hs.keys.inherit(&keys, trusted);
         c.hs.replay = replay;
         c.reconnect = old
             .hostmap
             .primaries()
             .iter()
+            .filter(|h| trusted(&h.cs.peer_cert))
             .map(|h| (h.vpn_addrs.clone(), h.remote()))
             .collect();
     }

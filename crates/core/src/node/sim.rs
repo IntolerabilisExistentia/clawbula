@@ -346,7 +346,7 @@ impl Sim {
         material: PkiMaterial,
     ) -> Result<(), super::NodeError> {
         let node = Arc::new(Node::new(cfg, &material, self.now)?);
-        node.inherit(&self.nodes[i].node);
+        node.inherit(&self.nodes[i].node, self.now);
         let n = &self.nodes[i];
         node.set_listen_port(n.addr.port());
         node.set_local_interfaces(n.interfaces());

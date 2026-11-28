@@ -687,8 +687,8 @@ impl Instance {
         let _swap = self.sh.swap.lock();
         let old = self.sh.plane();
         let old_node = old.node.clone();
-        let node = Arc::new(Node::new(cfg, material, Now::system())?);
-        node.inherit(&old_node);
+        let now = Now::system();
+        let node = Arc::new(Node::new(cfg, material, now)?);
         let (old_ts, new_ts) = (old.node.tun_settings(), node.tun_settings());
         let (old_ls, new_ls) = (old.node.listen_settings(), node.listen_settings());
         let own_tun = self.sh.tun.as_ref().is_some_and(|t| !t.is_adopted());
@@ -733,9 +733,10 @@ impl Instance {
         let w = self.sh.timer.clone();
         node.set_timer_waker(Box::new(move || w.wake()));
 
-        // Retire the old node before swapping the plane so it drops late
-        // packets instead of completing handshakes on a dead node.
+        // Retire the old node before inheriting state and swapping the plane so
+        // late packets cannot add keys, replay entries, or timestamps after inherit.
         let tunnels = old.node.shutdown();
+        node.inherit(&old_node, Now::system());
 
         {
             let ifs = self.sh.local_ifs.lock();

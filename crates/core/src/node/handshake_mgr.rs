@@ -305,18 +305,36 @@ impl Node {
     }
 
     /// Returns a strictly monotonic wall-clock timestamp for outbound message 1
-    /// so backward clock steps do not look like replays to peers.
+    /// so small backward clock steps do not look like replays to peers. If the
+    /// wall clock jumps backward past [`MAX_CLOCK_SKEW`](super::MAX_CLOCK_SKEW),
+    /// resets to `now` so RTC-less hosts are not permanently wedged on skew.
     pub(crate) fn next_handshake_time(&self, now: Now) -> u64 {
+        let skew = super::MAX_CLOCK_SKEW.as_nanos() as u64;
         let mut last = self.hs_time.load(std::sync::atomic::Ordering::Relaxed);
         loop {
-            let t = now.unix_nanos.max(last + 1);
+            let jumped_back = last.saturating_sub(now.unix_nanos) > skew;
+            let t = if jumped_back {
+                now.unix_nanos.max(1)
+            } else {
+                now.unix_nanos.max(last.saturating_add(1))
+            };
             match self.hs_time.compare_exchange_weak(
                 last,
                 t,
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return t,
+                Ok(_) => {
+                    if jumped_back {
+                        tracing::warn!(
+                            by = %crate::logging::Dur(std::time::Duration::from_nanos(
+                                last - now.unix_nanos
+                            )),
+                            "wall clock jumped backward past max skew; resetting handshake timestamp"
+                        );
+                    }
+                    return t;
+                }
                 Err(l) => last = l,
             }
         }
@@ -674,9 +692,15 @@ impl Node {
         if addrs.iter().any(|a| pki.state.is_vpn_addr(*a)) {
             return;
         }
+        if addrs
+            .iter()
+            .any(|&a| a != vpn && ctl.lighthouse.is_lighthouse_addr(a))
+        {
+            return;
+        }
         // Only trigger an immediate retry when this reply supplies a new key
-        // (duplicate replies arrive from multiple addresses).
-        if ctl.hs.keys.offered(&Arc::new(cert), now.mono) {
+        // for `vpn` (duplicate replies arrive from multiple addresses).
+        if ctl.hs.keys.offered(&Arc::new(cert), now, Some(vpn)) {
             let tunnel = self.tunnel_key(vpn);
             if ctl.tunnels.attempting(tunnel) {
                 self.tunnel_event(ctl, now, tunnel, Event::Retry, out);
@@ -903,8 +927,8 @@ impl Node {
         }));
         hi.relay_state
             .set_advertised(&self.relays_for(&hi.vpn_addrs));
-        if let Some(host) = from.relay_host() {
-            hi.relay_state.learn(host);
+        if let Some(r) = from.relay {
+            hi.relay_state.learn(self.relay_id(r.hop));
         }
         inc(&self.stats.handshakes_completed);
         ctl.hs.keys.proven(&hi.cs.peer_cert, now.mono);
@@ -1001,7 +1025,7 @@ impl Node {
         match to.relay {
             None => out.send_udp(to.addr, msg),
             Some(r) => {
-                hi.relay_state.learn(r.hop.vpn_addrs[0]);
+                hi.relay_state.learn(self.relay_id(r.hop));
                 self.send_via(now, &r.hop.path.load(), r.hop, r.stamp, msg, out);
             }
         }

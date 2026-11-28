@@ -187,11 +187,6 @@ impl<'a> Via<'a> {
         }
     }
 
-    #[inline]
-    pub fn relay_host(&self) -> Option<IpAddr> {
-        self.relay.map(|r| r.hop.vpn_addrs[0])
-    }
-
     /// Returns true if a direct packet, or a relayed packet from an accepted
     /// relay whose stamp matches `peer_addrs`.
     #[inline]
@@ -514,6 +509,18 @@ impl Node {
         inc(&self.stats.relay_notices);
     }
 
+    /// Canonical relay identifier for `hop`: the configured lighthouse address
+    /// in `hop.vpn_addrs` if any, else `hop.vpn_addrs[0]`. Prevents dual-stack
+    /// lighthouses from appearing under two addresses in `RelayState`.
+    pub(crate) fn relay_id(&self, hop: &Session) -> IpAddr {
+        let relays = &self.settings.load().relays;
+        hop.vpn_addrs
+            .iter()
+            .copied()
+            .find(|a| relays.contains(a))
+            .unwrap_or(hop.vpn_addrs[0])
+    }
+
     /// Handles a relay unreachable notice from `hi`: if `hi` is one of the
     /// relays used for the destination peer, holds it back for [`HOLD`] and
     /// notifies that peer's path machine.
@@ -529,7 +536,7 @@ impl Node {
             tracing::debug!(peer = %hi.peer(), len = payload.len(), "dropping a relay control message that names no address");
             return;
         };
-        let relay = hi.vpn_addrs[0];
+        let relay = self.relay_id(hi);
         #[cfg(test)]
         crate::wiretap::relay(crate::wiretap::RelayObs::NoticeHeard { relay, dest });
         let Some(peer) = self.hostmap.by_vpn_addr(dest) else {

@@ -834,3 +834,72 @@ fn simultaneous_open_converges_on_one_session() {
     assert_eq!(lost, 0);
     assert!(switches.len() >= 2);
 }
+
+#[test]
+fn backward_clock_jump_recovers_without_wedging_hs_time() {
+    let (mut sim, a, b) = pair("");
+    let a_key = *sim.node(a).pki.load().credential.keys.public();
+
+    // Small backward step (up to and including MAX_CLOCK_SKEW) stays strictly monotonic;
+    // stepping past MAX_CLOCK_SKEW resets to `now`.
+    let t1 = sim.node(a).next_handshake_time(sim.now);
+    let skew_ns = MAX_CLOCK_SKEW.as_nanos() as u64;
+    let at_skew = crate::time::Now {
+        mono: sim.now.mono,
+        unix_nanos: t1 - skew_ns,
+    };
+    let t2 = sim.node(a).next_handshake_time(at_skew);
+    assert_eq!(t2, t1 + 1, "jump equal to MAX_CLOCK_SKEW stays monotonic");
+    let past_skew = crate::time::Now {
+        mono: sim.now.mono,
+        unix_nanos: t2 - skew_ns - 1,
+    };
+    let t3 = sim.node(a).next_handshake_time(past_skew);
+    assert_eq!(t3, past_skew.unix_nanos, "jump past MAX_CLOCK_SKEW resets");
+
+    // Simulate an RTC-less router booting +10 minutes ahead of the peer.
+    let future_offset = (MAX_CLOCK_SKEW.as_secs() + 300) * 1_000_000_000;
+    // First learn b's key so a sends msg1 directly.
+    assert!(sim.ping_pong(a, b, 1, 2));
+    sim.advance(secs(200), secs(1));
+    assert!(!sim.tunnel(a, b));
+    let real_now = sim.now;
+    let a_future = crate::time::Now {
+        mono: real_now.mono,
+        unix_nanos: real_now.unix_nanos + future_offset,
+    };
+    let replay_before = sim.node(b).with_control(|c| c.hs.replay.last(&a_key));
+
+    // Generate msg1 with a's wrong future clock and deliver it to b at real_now.
+    let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 3, 4, b"skewed");
+    let mut buf = vec![0u8; super::HEADROOM + p.len() + super::TAILROOM];
+    buf[super::HEADROOM..super::HEADROOM + p.len()].copy_from_slice(&p);
+    let na = &mut sim.nodes[a];
+    na.out.udp.clear();
+    na.worker
+        .handle_tun(a_future, &mut buf, super::HEADROOM, p.len(), &mut na.out);
+    let future_m1s: Vec<Datagram> = std::mem::take(&mut na.out.udp)
+        .into_iter()
+        .map(|(dst, data)| Datagram {
+            src: na.addr,
+            dst,
+            data,
+        })
+        .collect();
+    assert!(!future_m1s.is_empty());
+    for d in &future_m1s {
+        let sent = inject(&mut sim, b, d, real_now);
+        assert!(sent.is_empty(), "future-skew msg1 must be rejected");
+    }
+    assert!(stat(&sim, b, |s| &s.handshakes_stale) >= 1);
+    assert_eq!(
+        sim.node(b).with_control(|c| c.hs.replay.last(&a_key)),
+        replay_before,
+        "rejected future-skew msg1 must not record a timestamp in ReplayTable"
+    );
+
+    // NTP steps a's clock backward by >MAX_CLOCK_SKEW to real_now; hs_time resets
+    // cleanly and the next handshake completes.
+    sim.advance(secs(7), ms(100));
+    assert!(sim.ping_pong(a, b, 5, 6));
+}

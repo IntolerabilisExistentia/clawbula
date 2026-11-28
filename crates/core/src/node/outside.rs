@@ -295,7 +295,12 @@ impl Node {
                 {
                     self.note_now(now);
                     let mut ctl = self.control.lock();
-                    if ctl.lighthouse.seen(hi.vpn_addrs[0], seen) {
+                    if let Some(&lh) = hi
+                        .vpn_addrs
+                        .iter()
+                        .find(|&&a| ctl.lighthouse.is_lighthouse_addr(a))
+                        && ctl.lighthouse.seen(lh, seen)
+                    {
                         tracing::debug!(lighthouse = %hi.peer(), %seen, "the lighthouse sees us elsewhere");
                         let event = super::path::Event::OwnCandidates;
                         self.path_event_all(&mut ctl, now, out, event);
