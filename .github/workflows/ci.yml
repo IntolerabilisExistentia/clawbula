@@ -25,6 +25,7 @@ jobs:
       rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
       android: ${{ github.event_name != 'pull_request' || steps.filter.outputs.android == 'true' }}
       e2e: ${{ github.event_name != 'pull_request' || steps.filter.outputs.e2e == 'true' }}
+      spec: ${{ github.event_name != 'pull_request' || steps.filter.outputs.spec == 'true' }}
       model: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model == 'true' }}
       proverif: ${{ github.event_name != 'pull_request' || steps.filter.outputs.proverif == 'true' }}
       kani: ${{ github.event_name != 'pull_request' || steps.filter.outputs.kani_core == 'true' || steps.filter.outputs.kani_mach == 'true' || steps.filter.outputs.kani_spec == 'true' }}
@@ -56,10 +57,13 @@ jobs:
               - 'crates/daemon/**'
               - 'crates/cert/**'
               - 'tests/e2e/**'
-            model:
+            spec:
               - *all
               - 'crates/spec/src/**'
               - 'crates/spec/Cargo.toml'
+              - 'crates/machines/**'
+            model:
+              - *all
               - 'crates/machines/**'
               - 'crates/model/**'
               - 'crates/core/**'
@@ -167,11 +171,11 @@ jobs:
           path: ${{ runner.temp }}/e2e
           if-no-files-found: ignore
 
-  model:
+  spec:
     needs: changes
-    if: needs.changes.outputs.model == 'true'
+    if: needs.changes.outputs.spec == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
@@ -182,7 +186,21 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
 
       - name: Check spec with Stateright
-        run: cargo test --release -p clawbula-spec --lib -- --include-ignored --nocapture
+        run: cargo test --release -p clawbula-spec --lib -- --include-ignored --nocapture --test-threads=1
+
+  model:
+    needs: changes
+    if: needs.changes.outputs.model == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
 
       - name: Check path machine model
         run: cargo xtask model
@@ -247,6 +265,7 @@ jobs:
       - rust
       - android
       - e2e
+      - spec
       - model
       - proverif
       - kani
