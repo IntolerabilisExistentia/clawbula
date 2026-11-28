@@ -525,6 +525,70 @@ pub struct SessionInit {
     pub now: Instant,
 }
 
+/// Monotonic `(mark_at, mark)` pair recording the first outbound packet counter
+/// sent after each dead-peer timer arming (`PeerTimers::armed_at`).
+///
+/// Ownership / Lipton contract:
+/// - Fast path (`record` when already marked for `armed`, and `acked`) is
+///   lock-free (`Relaxed`/`Acquire` loads only).
+/// - Cold path (`record` on a new `armed > last`) serializes under `update` and
+///   advances `last` strictly monotonically, bracketing the `mark` write with a
+///   `u64::MAX` sentinel in `mark_at` so stale workers cannot clobber `mark` or
+///   regress `mark_at`, and `acked` cannot observe a torn `(mark_at, mark)` pair.
+struct TxMark {
+    mark: AtomicU64,
+    mark_at: AtomicU64,
+    update: Mutex<u64>,
+}
+
+impl TxMark {
+    const UPDATING: u64 = u64::MAX;
+
+    fn new() -> TxMark {
+        TxMark {
+            mark: AtomicU64::new(0),
+            mark_at: AtomicU64::new(0),
+            update: Mutex::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, armed: u64, counter: u64) {
+        let cur = self.mark_at.load(Ordering::Relaxed);
+        if cur != Self::UPDATING && cur >= armed {
+            return;
+        }
+        self.record_slow(armed, counter);
+    }
+
+    #[cold]
+    fn record_slow(&self, armed: u64, counter: u64) {
+        let mut last = self.update.lock();
+        if *last >= armed || armed == Self::UPDATING {
+            return;
+        }
+        *last = armed;
+        // Commit protocol: invalidate `mark_at` before writing `mark`, then
+        // publish `armed` with Release. Because `last` is strictly increasing,
+        // each non-zero `armed` is published at most once (no ABA).
+        self.mark_at.store(Self::UPDATING, Ordering::Release);
+        self.mark.store(counter, Ordering::Release);
+        self.mark_at.store(armed, Ordering::Release);
+    }
+
+    #[inline]
+    fn acked(&self, armed: u64, ack: u32) -> bool {
+        if armed == Self::UPDATING || self.mark_at.load(Ordering::Acquire) != armed {
+            return false;
+        }
+        // Load-bearing `Acquire`: pairs with `mark.store(Release)` from any
+        // newer writer so the re-check of `mark_at` below cannot read an older
+        // `armed` after observing a newer `mark` (no separate fence needed).
+        let m = self.mark.load(Ordering::Acquire);
+        self.mark_at.load(Ordering::Acquire) == armed && crate::wire::acks(ack, m)
+    }
+}
+
 /// Active tunnel session. Hot fields use atomics or `ArcSwap`; remaining fields
 /// are immutable or behind a cold mutex.
 pub struct Session {
@@ -539,9 +603,8 @@ pub struct Session {
     /// One past the highest roaming packet counter received on this session
     /// (path probes/replies do not advance it). Echoed in outbound `ack`.
     roam_ctr: AtomicU64,
-    /// Counter of the first outbound packet after `mark_at` (see [`Session::tx_mark`]).
-    mark: AtomicU64,
-    mark_at: AtomicU64,
+    /// Counter of the first outbound packet after `armed_at` (see [`Session::tx_mark`]).
+    tx_mark: TxMark,
     pub remotes: Arc<RemoteList>,
     pub reply: Option<Reply>,
     /// Direct address the handshake arrived on (`None` if relayed).
@@ -614,8 +677,7 @@ impl Session {
             cs: init.cs,
             rx_at: AtomicU64::new(0),
             roam_ctr: AtomicU64::new(0),
-            mark: AtomicU64::new(0),
-            mark_at: AtomicU64::new(0),
+            tx_mark: TxMark::new(),
             remotes: init.remotes,
             reply: init.reply,
             from: init.remote,
@@ -773,23 +835,17 @@ impl Session {
     }
 
     /// Marks `counter` as the first outbound packet for the current dead-peer
-    /// timer arming (`mark_at` Release pairs with `acked`'s Acquire load).
+    /// timer arming.
     #[inline]
     pub fn tx_mark(&self, counter: u64) {
-        let armed = self.timers.armed_at();
-        if self.mark_at.load(Ordering::Relaxed) != armed {
-            self.mark.store(counter, Ordering::Relaxed);
-            self.mark_at.store(armed, Ordering::Release);
-        }
+        self.tx_mark.record(self.timers.armed_at(), counter);
     }
 
     /// Returns true if wire `ack` covers a packet sent on this session since the
-    /// dead-peer timer's latest arming (`mark_at` Acquire pairs with `tx_mark`).
+    /// dead-peer timer's latest arming.
     #[inline]
     pub fn acked(&self, ack: u32) -> bool {
-        let armed = self.timers.armed_at();
-        self.mark_at.load(Ordering::Acquire) == armed
-            && crate::wire::acks(ack, self.mark.load(Ordering::Relaxed))
+        self.tx_mark.acked(self.timers.armed_at(), ack)
     }
 
     #[cfg(test)]
@@ -1065,5 +1121,33 @@ mod tests {
         assert_eq!(h.remote(), Some(a));
         assert_eq!(h.with_path(|m| m.remembered()), Some([Some(a), None]));
         assert!(!h.remotes.copy_addrs().contains(&a));
+    }
+
+    #[test]
+    fn tx_mark_monotonic_and_non_regressing() {
+        let m = TxMark::new();
+        // Before any arming (`armed == 0`), mark 0 accepts ack >= 1.
+        assert!(m.acked(0, 1));
+        assert!(!m.acked(0, 0));
+
+        // First packet after arming 10 marks counter 100.
+        m.record(10, 100);
+        assert!(!m.acked(10, 100));
+        assert!(m.acked(10, 101));
+
+        // Duplicate record for the same arming keeps the first counter.
+        m.record(10, 105);
+        assert!(m.acked(10, 101));
+
+        // Newer arming advances mark_at and mark.
+        m.record(20, 200);
+        assert!(!m.acked(10, 201), "old arming is no longer matched");
+        assert!(!m.acked(20, 200));
+        assert!(m.acked(20, 201));
+
+        // Stale worker from an older arming cannot regress mark_at or clobber mark.
+        m.record(10, 50);
+        assert!(!m.acked(20, 51));
+        assert!(m.acked(20, 201));
     }
 }
