@@ -49,6 +49,16 @@ impl Bucket {
         self.tokens
     }
 
+    #[cfg(kani)]
+    pub(crate) fn from_parts(tokens: f64, at: Instant) -> Bucket {
+        Bucket { tokens, at }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn at(&self) -> Instant {
+        self.at
+    }
+
     pub fn take(&mut self) -> bool {
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
