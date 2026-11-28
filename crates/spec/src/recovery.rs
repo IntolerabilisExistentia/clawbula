@@ -291,6 +291,288 @@ mod proofs {
         assert!(works(&net, m, a), "works");
         kani::cover!(true, "a delivery");
     }
+
+    /// Swaps members `A <-> B` on an address (`mirror::addr`).
+    fn swap_member_addr(a: crate::net::Addr) -> crate::net::Addr {
+        if (2..=9).contains(&a) || a == 28 || a == 29 {
+            a ^ 1
+        } else {
+            a
+        }
+    }
+
+    fn swap_member_set(s: crate::Set) -> crate::Set {
+        const LOW: crate::Set = 1 << 2 | 1 << 4 | 1 << 6 | 1 << 8 | 1 << 28;
+        const HIGH: crate::Set = LOW << 1;
+        (s & !(LOW | HIGH)) | ((s & LOW) << 1) | ((s & HIGH) >> 1)
+    }
+
+    fn swap_member_net(net: &Net) -> Net {
+        let mut routers = net.routers;
+        for r in &mut routers {
+            for x in &mut r.maps {
+                if let Some(m) = x.inside {
+                    x.inside = Some(if m < 2 { 1 - m } else { m });
+                }
+                x.dst = swap_member_addr(x.dst);
+                x.allowed = swap_member_set(x.allowed);
+            }
+        }
+        Net {
+            lan: [net.lan[B], net.lan[A]],
+            routers,
+            multi: [net.multi[B], net.multi[A]],
+            rehomed: [net.rehomed[B], net.rehomed[A]],
+            crossed: [net.crossed[B], net.crossed[A]],
+            deaf: [net.deaf[B], net.deaf[A]],
+        }
+    }
+
+    /// Swaps LAN indices `l1 <-> l2` (`1..=LANS`) across private and mapped addresses.
+    fn swap_lan_addr(a: crate::net::Addr, l1: u8, l2: u8) -> crate::net::Addr {
+        if let Some(l) = crate::net::lan_of_private(a) {
+            let nl = if l == l1 {
+                l2
+            } else if l == l2 {
+                l1
+            } else {
+                l
+            };
+            let m = usize::from((a - 4) % 2);
+            crate::net::private(m, nl)
+        } else if let Some((l, j)) = crate::net::mapping_of(a) {
+            let nl = if l == l1 {
+                l2
+            } else if l == l2 {
+                l1
+            } else {
+                l
+            };
+            crate::net::mapped(nl, j)
+        } else {
+            a
+        }
+    }
+
+    fn swap_lan_set(s: crate::Set, l1: u8, l2: u8) -> crate::Set {
+        // Branchless bit-block swap for adjacent LAN pairs (1<->2 or 2<->3):
+        // private bits are 2-wide at 4 + 2*(l-1); mapped bits are 6-wide at 10 + 6*(l-1).
+        let (p_shift, m_shift) = if l1 == 1 && l2 == 2 {
+            (4u32, 10u32)
+        } else {
+            (6u32, 16u32)
+        };
+        let p_lo = 0b11u32 << p_shift;
+        let p_hi = p_lo << 2;
+        let m_lo = 0x3fu32 << m_shift;
+        let m_hi = m_lo << 6;
+        (s & !(p_lo | p_hi | m_lo | m_hi))
+            | ((s & p_lo) << 2)
+            | ((s & p_hi) >> 2)
+            | ((s & m_lo) << 6)
+            | ((s & m_hi) >> 6)
+    }
+
+    fn swap_lan_net(net: &Net, l1: u8, l2: u8) -> Net {
+        let map_lan = |l: u8| {
+            if l == l1 {
+                l2
+            } else if l == l2 {
+                l1
+            } else {
+                l
+            }
+        };
+        let mut routers = net.routers;
+        routers.swap(usize::from(l1 - 1), usize::from(l2 - 1));
+        for r in &mut routers {
+            for x in &mut r.maps {
+                x.dst = swap_lan_addr(x.dst, l1, l2);
+                x.allowed = swap_lan_set(x.allowed, l1, l2);
+            }
+        }
+        Net {
+            lan: [map_lan(net.lan[A]), map_lan(net.lan[B])],
+            routers,
+            ..*net
+        }
+    }
+
+    fn any_valid_net() -> Net {
+        let mut net: Net = kani::any();
+        kani::assume(net.lan[A] as usize <= crate::net::LANS);
+        kani::assume(net.lan[B] as usize <= crate::net::LANS);
+        for r in &mut net.routers {
+            for x in &mut r.maps {
+                if let Some(m) = x.inside {
+                    kani::assume(m < 2);
+                }
+            }
+        }
+        net
+    }
+
+    /// Verifies that swapping members `A <-> B` is an exact automorphism of
+    /// `egress` and `ingress`, validating the `m = A` symmetry reduction in
+    /// [`symmetric_net`].
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_member_symmetry() {
+        let net = any_valid_net();
+        let swapped = swap_member_net(&net);
+
+        let m = member_index();
+        let src = any_addr();
+        let dst = any_addr();
+
+        let (mut n1, mut n2) = (net, swapped);
+        let e1 = n1.egress(m, dst);
+        let e2 = n2.egress(other(m), swap_member_addr(dst));
+        assert_eq!(e1.map(swap_member_addr), e2, "egress commutes");
+        assert!(swap_member_net(&n1) == n2, "egress state commutes");
+
+        let i1 = net.ingress(src, dst).map(|r| match r {
+            crate::net::Reach::Hub => crate::net::Reach::Hub,
+            crate::net::Reach::Member(k) => crate::net::Reach::Member(other(k)),
+        });
+        let i2 = swapped.ingress(swap_member_addr(src), swap_member_addr(dst));
+        assert_eq!(i1, i2, "ingress commutes");
+        kani::cover!(e1.is_some() && i1.is_some(), "delivered");
+    }
+
+    fn assert_lan_symmetry(l1: u8, l2: u8) {
+        let net = any_valid_net();
+        let swapped = swap_lan_net(&net, l1, l2);
+
+        let m = member_index();
+        let src = any_addr();
+        let dst = any_addr();
+
+        let (mut n1, mut n2) = (net, swapped);
+        let e1 = n1.egress(m, dst);
+        let e2 = n2.egress(m, swap_lan_addr(dst, l1, l2));
+        assert_eq!(e1.map(|a| swap_lan_addr(a, l1, l2)), e2, "egress commutes");
+        assert!(swap_lan_net(&n1, l1, l2) == n2, "egress state commutes");
+
+        let i1 = net.ingress(src, dst);
+        let i2 = swapped.ingress(swap_lan_addr(src, l1, l2), swap_lan_addr(dst, l1, l2));
+        assert_eq!(i1, i2, "ingress commutes");
+        kani::cover!(e1.is_some() && i1.is_some(), "delivered");
+    }
+
+    /// Verifies that swapping LANs `1 <-> 2` is an exact automorphism of
+    /// `egress` and `ingress` (together with `2 <-> 3`, generates all LAN
+    /// permutations validating [`symmetric_net`]).
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_12_symmetry() {
+        assert_lan_symmetry(1, 2);
+    }
+
+    /// Verifies that swapping LANs `2 <-> 3` is an exact automorphism of
+    /// `egress` and `ingress`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_23_symmetry() {
+        assert_lan_symmetry(2, 3);
+    }
+
+    /// Verifies that swapping members `A <-> B` preserves `net_ok` and commutes
+    /// with `face`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_member_ok_face_symmetry() {
+        let net = any_valid_net();
+        let swapped = swap_member_net(&net);
+        assert_eq!(net_ok(&net), net_ok(&swapped), "net_ok invariant");
+        let m = member_index();
+        let dst = any_addr();
+        let f1 = net.face(m, dst);
+        assert_eq!(
+            f1.map(swap_member_addr),
+            swapped.face(other(m), swap_member_addr(dst)),
+            "face commutes"
+        );
+        kani::cover!(net_ok(&net) && f1.is_some(), "valid net with face");
+    }
+
+    /// Verifies that swapping members `A <-> B` commutes with `reach_sets`.
+    /// Fixing `m = A` is exact because `swap_member_net` is an involution
+    /// (substituting `swap_member_net(&net)` gives the `m = B` case).
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_member_reach_symmetry() {
+        let net = any_valid_net();
+        let swapped = swap_member_net(&net);
+        let (r1, w1) = net.reach_sets(A);
+        let (r2, w2) = swapped.reach_sets(B);
+        assert_eq!(
+            (swap_member_set(r1), swap_member_set(w1)),
+            (r2, w2),
+            "reach_sets commutes"
+        );
+        kani::cover!(r1 != 0 && w1 != 0, "reachable and working addrs");
+    }
+
+    fn assert_lan_ok_face_symmetry(l1: u8, l2: u8) {
+        let net = any_valid_net();
+        let swapped = swap_lan_net(&net, l1, l2);
+        assert_eq!(net_ok(&net), net_ok(&swapped), "net_ok invariant");
+        let m = member_index();
+        let dst = any_addr();
+        let f1 = net.face(m, dst);
+        assert_eq!(
+            f1.map(|a| swap_lan_addr(a, l1, l2)),
+            swapped.face(m, swap_lan_addr(dst, l1, l2)),
+            "face commutes"
+        );
+        kani::cover!(net_ok(&net) && f1.is_some(), "valid net with face");
+    }
+
+    fn assert_lan_reach_symmetry(l1: u8, l2: u8) {
+        let net = any_valid_net();
+        let swapped = swap_lan_net(&net, l1, l2);
+        // Fixing `m = A` is exact given `net_member_reach_symmetry` (conjugate
+        // by `swap_member_net` to obtain `m = B`).
+        let (r1, w1) = net.reach_sets(A);
+        let (r2, w2) = swapped.reach_sets(A);
+        assert_eq!(
+            (swap_lan_set(r1, l1, l2), swap_lan_set(w1, l1, l2)),
+            (r2, w2),
+            "reach_sets commutes"
+        );
+        kani::cover!(r1 != 0 && w1 != 0, "reachable and working addrs");
+    }
+
+    /// Verifies that swapping LANs `1 <-> 2` preserves `net_ok` and commutes
+    /// with `face`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_12_ok_face_symmetry() {
+        assert_lan_ok_face_symmetry(1, 2);
+    }
+
+    /// Verifies that swapping LANs `2 <-> 3` preserves `net_ok` and commutes
+    /// with `face`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_23_ok_face_symmetry() {
+        assert_lan_ok_face_symmetry(2, 3);
+    }
+
+    /// Verifies that swapping LANs `1 <-> 2` commutes with `reach_sets`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_12_reach_symmetry() {
+        assert_lan_reach_symmetry(1, 2);
+    }
+
+    /// Verifies that swapping LANs `2 <-> 3` commutes with `reach_sets`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn net_lan_23_reach_symmetry() {
+        assert_lan_reach_symmetry(2, 3);
+    }
 }
 
 // ---- what holds whatever happens -----------------------------------------

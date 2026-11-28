@@ -15,8 +15,8 @@
 //!    both ends.
 //!
 //! Where a lemma involves the session or path machine, its machine-level half
-//! is proved by Kani in `proofs::outage` (except the keepalive machine part,
-//! which is not yet proved, and member-only lemmas that have no machine half).
+//! is proved by Kani in `proofs::outage` (member-only lemmas have no machine
+//! half).
 //! Deferred network changes on idle tunnels are proved via `path_change_*` and
 //! `path_use_due`. Full single-member steps including `Member` glue are checked
 //! by `check::outage::lemma_search`; that rounds keep arriving and stale

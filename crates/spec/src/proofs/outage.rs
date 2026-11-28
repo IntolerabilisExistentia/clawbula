@@ -36,6 +36,7 @@ struct Did {
     opened: Set,
     sent: Set,
     test: Set,
+    keepalive: Set,
 }
 
 impl Out<Action> for Did {
@@ -58,6 +59,7 @@ impl Out<Action> for Did {
             Action::Opened(i) => self.opened |= bit(i),
             Action::Send { round, .. } => self.sent |= bit(round),
             Action::Test(s) => self.test |= bit(s),
+            Action::Keepalive(s) => self.keepalive |= bit(s),
             _ => {}
         }
     }
@@ -163,6 +165,25 @@ fn tunnel_fires_dead() {
     assert!(
         t.current().is_none() || (d.dead && t.attempt().is_some()),
         "fires into an attempt"
+    );
+    kani::cover!(t.current().is_some(), "the session kept");
+}
+
+/// Machine half of `r6_keepalive`: with a primary session, a due keepalive
+/// check emits `Action::Keepalive` on that session (unless `current` was
+/// removed as an orphan, spent, or invalid with `remove_all`, which
+/// `lemma_search` rules out). Assumes `settled`.
+#[kani::proof]
+#[kani::unwind(9)]
+fn tunnel_keepalive() {
+    let (mut t, f, mut c) = any_tunnel();
+    let p = id();
+    kani::assume(t.primary_at(&c) == Some(p) && c.check_due && c.keepalive_due);
+    kani::assume(settled(&t, &f, &c));
+    let d = run(&mut t, Event::Tick, &f, &mut c);
+    assert!(
+        t.current().is_none() || d.keepalive & bit(p) != 0,
+        "emits keepalive on primary"
     );
     kani::cover!(t.current().is_some(), "the session kept");
 }
