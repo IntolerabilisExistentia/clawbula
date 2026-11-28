@@ -1,0 +1,259 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      android: ${{ github.event_name != 'pull_request' || steps.filter.outputs.android == 'true' }}
+      e2e: ${{ github.event_name != 'pull_request' || steps.filter.outputs.e2e == 'true' }}
+      model: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model == 'true' }}
+      proverif: ${{ github.event_name != 'pull_request' || steps.filter.outputs.proverif == 'true' }}
+      kani: ${{ github.event_name != 'pull_request' || steps.filter.outputs.kani_core == 'true' || steps.filter.outputs.kani_mach == 'true' || steps.filter.outputs.kani_spec == 'true' }}
+      kani_suites: ${{ steps.kani.outputs.suites }}
+    steps:
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            all: &all
+              - '.github/workflows/ci.yml'
+              - '.cargo/**'
+              - 'crates/xtask/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            rust:
+              - *all
+              - 'crates/**'
+              - 'examples/**'
+            android:
+              - *all
+              - 'android/**'
+            e2e:
+              - *all
+              - 'crates/core/**'
+              - 'crates/net/**'
+              - 'crates/machines/**'
+              - 'crates/daemon/**'
+              - 'crates/cert/**'
+              - 'tests/e2e/**'
+            model:
+              - *all
+              - 'crates/spec/src/**'
+              - 'crates/spec/Cargo.toml'
+              - 'crates/machines/**'
+              - 'crates/model/**'
+              - 'crates/core/**'
+            proverif:
+              - *all
+              - 'crates/spec/proverif/**'
+            kani_core:
+              - *all
+              - 'crates/core/**'
+              - 'crates/machines/**'
+            kani_mach:
+              - *all
+              - 'crates/machines/**'
+            kani_spec:
+              - *all
+              - 'crates/spec/src/**'
+              - 'crates/spec/Cargo.toml'
+              - 'crates/machines/**'
+
+      - id: kani
+        if: github.event_name == 'pull_request'
+        env:
+          KANI_CORE: ${{ steps.filter.outputs.kani_core }}
+          KANI_MACH: ${{ steps.filter.outputs.kani_mach }}
+          KANI_SPEC: ${{ steps.filter.outputs.kani_spec }}
+        run: |
+          suites=()
+          if [[ "$KANI_CORE" == "true" ]]; then suites+=(core); fi
+          if [[ "$KANI_MACH" == "true" ]]; then suites+=(mach); fi
+          if [[ "$KANI_SPEC" == "true" ]]; then suites+=(spec); fi
+          echo "suites=${suites[*]}" >> "$GITHUB_OUTPUT"
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Rust checks
+        run: cargo xtask ci
+
+  android:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+
+      - name: Run Android unit tests and lint
+        run: cargo xtask android check
+
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Install e2e dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update
+          sudo apt-get install --yes nftables iproute2 iputils-ping tcpdump iperf3
+
+      - name: Run e2e scenarios
+        env:
+          E2E_TMPDIR: ${{ runner.temp }}/e2e
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+        run: |
+          mkdir -p "$E2E_TMPDIR"
+          cargo xtask e2e
+
+      - name: Upload failed e2e logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
+  model:
+    needs: changes
+    if: needs.changes.outputs.model == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Check spec with Stateright
+        run: cargo test --release -p clawbula-spec --lib -- --include-ignored --nocapture
+
+      - name: Check path machine model
+        run: cargo xtask model
+
+      - name: Run simulator exploration
+        run: cargo xtask explore
+
+  proverif:
+    needs: changes
+    if: needs.changes.outputs.proverif == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Build ProVerif 2.05
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ocaml
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o proverif2.05.tar.gz
+          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  proverif2.05.tar.gz" | sha256sum -c -
+          tar -xzf proverif2.05.tar.gz
+          cd proverif2.05
+          ./build -nointeract
+
+      - name: Run ProVerif models
+        env:
+          PROVERIF: ${{ runner.temp }}/proverif2.05/proverif
+        run: cargo xtask proverif
+
+  kani:
+    needs: changes
+    if: needs.changes.outputs.kani == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Install Kani 0.68.0
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Run Kani proofs
+        env:
+          KANI_SUITES: ${{ needs.changes.outputs.kani_suites }}
+        run: |
+          read -ra suites <<< "$KANI_SUITES"
+          cargo xtask kani "${suites[@]}"
+
+  release:
+    needs:
+      - rust
+      - android
+      - e2e
+      - model
+      - proverif
+      - kani
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    secrets:
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
