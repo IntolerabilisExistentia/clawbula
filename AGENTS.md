@@ -1,3 +1,8 @@
+# Commits
+
+- **One commit per logical feature:** Keep history uncluttered (squashed-branch style); fold fixes into the feature commit rather than adding churn.
+- **Conventional Commits:** Use standard types plus `proof(scope?): ...` for verification and proof changes.
+
 # Verification Discipline
 
 Kani checks each harness in isolation and has no kernel checking how harnesses compose. When changing proofs or models, audit the seams:
