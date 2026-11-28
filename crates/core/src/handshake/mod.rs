@@ -9,8 +9,9 @@
 //! ```
 //!
 //! The payload is a [`HandshakePayload`] padded so that message 1 has a
-//! random length in `MSG1_MIN..=obfs::MSG1_TARGET_MAX` and message 2 a random
-//! length no larger than the message 1 it answers.
+//! random length in `MSG1_MIN..=obfs::MSG1_TARGET_MAX` on odd tries (escalating
+//! toward `MSG1_MAX` on even retries for large-cert responders) and message 2 a
+//! random length no larger than the message 1 it answers.
 //!
 //! Both payloads carry the sender's certificate without its public key (the
 //! Noise static key). Certificates are opaque here: the caller verifies the

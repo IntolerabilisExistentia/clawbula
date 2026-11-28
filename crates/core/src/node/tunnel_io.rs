@@ -217,9 +217,10 @@ impl RoundBuilder<'_> {
         &mut self,
         psk: &crate::crypto::Psk,
         taken: Option<u32>,
+        tries: u8,
     ) -> Option<(Box<cert_request::Pending>, Vec<u8>)> {
         for _ in 0..32 {
-            let (lo, hi) = crate::obfs::msg1_lens(0);
+            let (lo, hi) = crate::obfs::msg1_lens_for_try(0, tries);
             let len = crate::random::in_range(lo, hi);
             let (req, msg) = cert_request::request(psk, self.vpn, self.now.unix_secs(), len);
             if Some(req.id) != taken && self.node.index_free(self.pending, req.id) {
@@ -231,8 +232,8 @@ impl RoundBuilder<'_> {
         None
     }
 
-    fn cert_request(&mut self, psk: &crate::crypto::Psk) -> Option<Built<NodeTypes>> {
-        let (req, msg) = self.ask(psk, None)?;
+    fn cert_request(&mut self, psk: &crate::crypto::Psk, tries: u8) -> Option<Built<NodeTypes>> {
+        let (req, msg) = self.ask(psk, None, tries)?;
         Some(Built {
             index: req.id,
             order: None,
@@ -248,7 +249,7 @@ impl RoundBuilder<'_> {
         let pki = self.pki.clone();
         let psk = pki.credential.psks.for_attempt(u32::from(tries).max(1));
         let Some(rs) = self.keys.get(self.vpn, self.now.unix_secs()) else {
-            return self.cert_request(psk);
+            return self.cert_request(psk, tries);
         };
         let level = self.node.peer_level(self.keys, self.vpn, self.now);
         if level == Level::None {
@@ -275,7 +276,7 @@ impl RoundBuilder<'_> {
                 ),
             ),
             &cands,
-            Pad::Random,
+            Pad::Retry(tries),
         ) {
             Ok(x) => x,
             Err(e) => {
@@ -288,7 +289,7 @@ impl RoundBuilder<'_> {
         // If the cached key is doubted, attach a parallel cert request so a
         // rekeyed peer can reply with its new key.
         let ask = if self.keys.doubted(self.vpn) {
-            self.ask(psk, Some(index))
+            self.ask(psk, Some(index), tries)
         } else {
             None
         };
@@ -472,7 +473,19 @@ impl Node {
                         if !payload.packet_store.is_empty() {
                             tracing::trace!(peer = %key, count = payload.packet_store.len(), "dropping the queued packets");
                         }
-                        let lighthouse = ctl.lighthouse.is_any_lighthouse_addr(&[key]);
+                        let addrs = ctl
+                            .hs
+                            .keys
+                            .cert(key, now.unix_secs())
+                            .map(|c| {
+                                c.certificate
+                                    .networks()
+                                    .iter()
+                                    .map(|n| n.addr())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| vec![key]);
+                        let lighthouse = ctl.lighthouse.is_any_lighthouse_addr(&addrs);
                         if lighthouse && self.heard_nothing_since(started) {
                             self.deaf.store(true, std::sync::atomic::Ordering::Relaxed);
                         }

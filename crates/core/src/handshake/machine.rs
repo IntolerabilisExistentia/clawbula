@@ -15,6 +15,9 @@ use crate::wire::{self, INDEX_LEN, MSG1_BASE, MSG1_MAX, MSG2_BASE};
 pub enum Pad {
     /// A random length in the valid range.
     Random,
+    /// A random length for handshake attempt `tries` (1-based), raising the
+    /// length floor on retries so large-cert responders fit without stalling.
+    Retry(u8),
     /// This total datagram length, clamped to what is valid. For tests and vectors.
     Total(usize),
 }
@@ -23,7 +26,7 @@ impl Pad {
     /// The datagram length, within `lo..=hi`.
     fn pick(self, (lo, hi): (usize, usize)) -> usize {
         match self {
-            Pad::Random => crate::random::in_range(lo, hi),
+            Pad::Random | Pad::Retry(_) => crate::random::in_range(lo, hi),
             Pad::Total(n) => n.clamp(lo, hi),
         }
     }
@@ -109,7 +112,11 @@ impl Initiator {
             MSG1_MAX - MSG1_BASE - cert.len(),
         );
         let min = MSG1_BASE + cert.len() + cands_len(cands);
-        let total = pad.pick(crate::obfs::msg1_lens(min));
+        let range = match pad {
+            Pad::Retry(tries) => crate::obfs::msg1_lens_for_try(min, tries),
+            Pad::Random | Pad::Total(_) => crate::obfs::msg1_lens(min),
+        };
+        let total = pad.pick(range);
         let mut payload = Vec::with_capacity(total);
         HandshakePayload::msg1(local_index, time, role, cert.clone(), cands.to_vec()).encode(
             &mut payload,
