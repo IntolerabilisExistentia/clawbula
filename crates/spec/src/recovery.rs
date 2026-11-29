@@ -30,6 +30,7 @@ macro_rules! anyway {
             "net" => net_ok(&$s.net),
             "held facts" => held_facts($l),
             "heard proven" => heard_proven($l),
+            "probe heard" => probe_heard($s),
             "follows" => follows($s),
             "ordered" => ordered($s),
             "superseded" => superseded($s),
@@ -1093,6 +1094,28 @@ fn relay_level(l: &Look) -> bool {
                             && p.remembered() == [None, None]
                     }))
         })
+}
+
+/// A member holding `sess` only has a direct `Reply` to `dst` in flight if it
+/// has already heard direct traffic from `dst`, and only has a direct `Probe`
+/// to `dst` in flight if `dst` is known (heard, configured, or in `path`'s
+/// peer/reflexive sets).
+fn probe_heard(s: &State) -> bool {
+    s.flight.iter().flatten().all(|d| match (d.from, d.msg) {
+        (crate::Who::Member(m), Msg::Direct(Inner::Reply { sess, .. })) => {
+            let x = &s.members[usize::from(m)];
+            !x.tunnel.has(sess) || x.heard & bit(d.dst) != 0
+        }
+        (crate::Who::Member(m), Msg::Direct(Inner::Probe { sess, .. })) => {
+            let x = &s.members[usize::from(m)];
+            let known = x.heard
+                | bit(x.configured)
+                | x.path
+                    .map_or(0, |p| p.peer() | p.paths().reflexive | p.probes().probing);
+            !x.tunnel.has(sess) || known & bit(d.dst) != 0
+        }
+        _ => true,
+    })
 }
 
 /// Returns the first failing global invariant clause name, if any.

@@ -396,7 +396,6 @@ name = "clawbula-spec"
 version = "0.1.6"
 dependencies = [
  "clawbula-machines",
- "stateright",
 ]
 
 [[package]]

@@ -184,15 +184,6 @@ pub struct State {
     pub hubbed: bool,
     pub public: [bool; 2],
     pub lowest: [Level; 2],
-    /// Count of challenge timeouts (path deaths) and slow-timer rescues.
-    pub deaths: u8,
-    pub rescues: u8,
-    /// Model-checker ghost counters (`check::Spec`): handshake attempts started
-    /// since agreement/upset (capped at 2), whether one was started, and
-    /// whether a second was started without an intervening upset.
-    pub recovery: [u8; 2],
-    pub shook: [bool; 2],
-    pub shaken: bool,
     /// Addresses whose failure backoff has already expired once since the last
     /// failure/handshake/peer-probe, and addresses already granted one probe
     /// renewal per failure (prevents infinite periodic retry loops in the model).
@@ -208,8 +199,19 @@ pub struct State {
     /// the peer's while both remain armed. Cleared when either clears/fires or
     /// when relative ordering becomes ambiguous within a step.
     pub late: [bool; 2],
-    pub steps: u16,
     pub violation: Option<&'static str>,
+}
+
+/// Per-step ghost deltas emitted by [`State::step`]. Kept off [`State`] so the
+/// type system guarantees transition behavior cannot depend on ghost counters
+/// and equivalent protocol states merge in model checking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepDelta {
+    pub roams: [u8; 2],
+    pub handshakes: [u8; 2],
+    pub deaths: u8,
+    pub rescues: u8,
+    pub started: [bool; 2],
 }
 
 /// World transition step.
@@ -345,17 +347,11 @@ impl State {
             hubbed: s.hub,
             public: s.public,
             lowest: [s.lowest[A].min(s.level[A]), s.lowest[B].min(s.level[B])],
-            deaths: 0,
-            rescues: 0,
-            recovery: [0; 2],
-            shook: [false; 2],
-            shaken: false,
             backoffs: [0; 2],
             renewed: [0; 2],
             lighthouse: false,
             started: [0; 2],
             late: [false; 2],
-            steps: 0,
             violation: None,
         };
         for m in [A, B] {
@@ -497,11 +493,18 @@ impl State {
     }
 
     /// Feeds `input` (at `wake`) to member `m` and enqueues all resulting sends.
+    #[cfg(test)]
     fn feed(&mut self, m: usize, input: Input, wake: Option<Wake>) {
+        let mut delta = StepDelta::default();
+        self.feed_with(m, input, wake, &mut delta);
+    }
+
+    /// Feeds `input` (at `wake`) to member `m`, enqueues all resulting sends,
+    /// and accumulates ghost deltas into `delta`.
+    fn feed_with(&mut self, m: usize, input: Input, wake: Option<Wake>, delta: &mut StepDelta) {
         let ctx = self.ctx(m);
         let clock = self.clock(m, wake);
         let mut out = Outbox::default();
-        let handshakes = self.members[m].handshakes;
         let armed = self.members[m].unanswered;
         // Session packets only answer peer timers if the session is currently held.
         let answers = match input {
@@ -516,6 +519,8 @@ impl State {
         };
         self.members[m].handle(&ctx, &clock, &mut self.stamp, input, &mut out);
         self.order_dead(m, armed, answers);
+        delta.roams[m] = delta.roams[m].saturating_add(out.roams);
+        delta.handshakes[m] = delta.handshakes[m].saturating_add(out.handshakes);
         if let Some(v) = out.violation {
             self.violation = Some(v);
         }
@@ -530,7 +535,7 @@ impl State {
             k += 1;
         }
         // Reset backoff/renewal tracking after a new handshake or cleared failure.
-        if self.members[m].handshakes != handshakes {
+        if out.handshakes > 0 {
             self.backoffs[m] = 0;
             self.renewed[m] = 0;
         }
@@ -611,6 +616,195 @@ impl State {
         self.sort_flight();
     }
 
+    /// Applies Kani-verified exact bisimulation canonicalizations (`compress_seq`,
+    /// `compress_moves`, `prune_deleted`) for exhaustive model checking.
+    #[cfg(not(kani))]
+    pub(crate) fn canonicalize(&mut self) {
+        self.compress_seq();
+        #[cfg(feature = "check")]
+        self.compress_moves();
+        self.prune_deleted();
+        self.sort_flight();
+    }
+
+    /// Order-preservingly rank-compresses each sender's sequence numbers
+    /// (`sent`, peer's `newest[*].1`, and in-flight `Data.n`) to `1..=k`
+    /// while preserving `0`.
+    #[cfg(not(kani))]
+    pub(crate) fn compress_seq(&mut self) {
+        for m in [A, B] {
+            let o = other(m);
+            let mut vals = [0u8; 16];
+            let mut len = 0usize;
+            let mut add = |v: u8| {
+                if v != 0 && !vals[..len].contains(&v) {
+                    vals[len] = v;
+                    len += 1;
+                }
+            };
+            add(self.members[m].sent);
+            for &(sess, n, _) in &self.members[o].newest {
+                if sess != 0 {
+                    add(n);
+                }
+            }
+            for d in self.flight.iter().flatten() {
+                let sender = match (d.from, &d.msg) {
+                    (Who::Member(x), Msg::Direct(i) | Msg::Forward(_, i)) => (usize::from(x), i),
+                    (Who::Hub, Msg::Forward(x, i)) => (usize::from(*x), i),
+                    _ => continue,
+                };
+                if sender.0 == m
+                    && let Inner::Data { n, .. } = *sender.1
+                {
+                    add(n);
+                }
+            }
+            vals[..len].sort_unstable();
+            let map = |v: u8| -> u8 {
+                if v == 0 {
+                    0
+                } else {
+                    (vals[..len].iter().position(|&x| x == v).unwrap() + 1) as u8
+                }
+            };
+            self.members[m].sent = map(self.members[m].sent);
+            for e in &mut self.members[o].newest {
+                if e.0 != 0 {
+                    e.1 = map(e.1);
+                }
+            }
+            for d in self.flight.iter_mut().flatten() {
+                let sender = match (d.from, &mut d.msg) {
+                    (Who::Member(x), Msg::Direct(i) | Msg::Forward(_, i)) => (usize::from(x), i),
+                    (Who::Hub, Msg::Forward(x, i)) => (usize::from(*x), i),
+                    _ => continue,
+                };
+                if sender.0 == m
+                    && let Inner::Data { n, .. } = sender.1
+                {
+                    *n = map(*n);
+                }
+            }
+        }
+    }
+
+    /// Order-preservingly rank-compresses each member's path-clock `moves`
+    /// space (`clock.moves`, peer's `clock.echo`, `followed`, and in-flight
+    /// `moves`/`echo`) to `1..=k` while preserving `0`.
+    #[cfg(all(not(kani), feature = "check"))]
+    pub(crate) fn compress_moves(&mut self) {
+        for m in [A, B] {
+            let o = other(m);
+            let mut vals = [0u16; 20];
+            let mut len = 0usize;
+            let mut add = |v: u16| {
+                if v != 0 && !vals[..len].contains(&v) {
+                    vals[len] = v;
+                    len += 1;
+                }
+            };
+            if let Some(p) = &self.members[m].path {
+                add(p.clock().moves);
+                if let Some((c, _)) = p.followed() {
+                    add(c.echo);
+                }
+            }
+            if let Some(p) = &self.members[o].path {
+                add(p.clock().echo);
+                if let Some((c, _)) = p.followed() {
+                    add(c.moves);
+                }
+            }
+            for d in self.flight.iter().flatten() {
+                let (x, i) = match (d.from, &d.msg) {
+                    (Who::Member(x), Msg::Direct(i) | Msg::Forward(_, i)) => (usize::from(x), i),
+                    (Who::Hub, Msg::Forward(x, i)) => (usize::from(*x), i),
+                    _ => continue,
+                };
+                if x == m {
+                    if let Inner::Data { moves, .. } = *i {
+                        add(moves);
+                    }
+                } else {
+                    match *i {
+                        Inner::Data { echo, .. }
+                        | Inner::Probe { echo, .. }
+                        | Inner::Reply { echo, .. }
+                        | Inner::Punch { echo, .. } => add(echo),
+                        _ => {}
+                    }
+                }
+            }
+            vals[..len].sort_unstable();
+            let map = |v: u16| -> u16 {
+                if v == 0 {
+                    0
+                } else {
+                    (vals[..len].iter().position(|&x| x == v).unwrap() + 1) as u16
+                }
+            };
+            if let Some(p) = &mut self.members[m].path {
+                let parts = p.parts_mut();
+                parts.clock.moves = map(parts.clock.moves);
+                if let Some((c, _)) = parts.followed.as_mut() {
+                    c.echo = map(c.echo);
+                }
+            }
+            if let Some(p) = &mut self.members[o].path {
+                let parts = p.parts_mut();
+                parts.clock.echo = map(parts.clock.echo);
+                if let Some((c, _)) = parts.followed.as_mut() {
+                    c.moves = map(c.moves);
+                }
+            }
+            for d in self.flight.iter_mut().flatten() {
+                let (x, i) = match (d.from, &mut d.msg) {
+                    (Who::Member(x), Msg::Direct(i) | Msg::Forward(_, i)) => (usize::from(x), i),
+                    (Who::Hub, Msg::Forward(x, i)) => (usize::from(*x), i),
+                    _ => continue,
+                };
+                if x == m {
+                    if let Inner::Data { moves, .. } = i {
+                        *moves = map(*moves);
+                    }
+                } else {
+                    match i {
+                        Inner::Data { echo, .. }
+                        | Inner::Probe { echo, .. }
+                        | Inner::Reply { echo, .. }
+                        | Inner::Punch { echo, .. } => *echo = map(*echo),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops `Member::deleted` bits for sessions that are neither in flight
+    /// nor held by the peer (so they can never arrive again).
+    #[cfg(not(kani))]
+    pub(crate) fn prune_deleted(&mut self) {
+        let mut flight_sess: Set = 0;
+        for d in self.flight.iter().flatten() {
+            let i = match &d.msg {
+                Msg::Direct(i) | Msg::Forward(_, i) => i,
+                _ => continue,
+            };
+            match *i {
+                Inner::Msg1 { stamp, .. } | Inner::Msg2 { stamp, .. } => flight_sess |= bit(stamp),
+                Inner::Data { sess, .. }
+                | Inner::Probe { sess, .. }
+                | Inner::Reply { sess, .. }
+                | Inner::Punch { sess, .. } => flight_sess |= bit(sess),
+                _ => {}
+            }
+        }
+        let held = [self.members[A].tunnel.held(), self.members[B].tunnel.held()];
+        self.members[A].deleted &= flight_sess | held[B];
+        self.members[B].deleted &= flight_sess | held[A];
+    }
+
     /// Restarts member `m` with a fresh state (preserving config and allow list).
     pub fn restart(&mut self, m: usize) {
         let x = &self.members[m];
@@ -628,13 +822,13 @@ impl State {
         self.settle();
     }
 
-    fn deliver(&mut self, i: usize) {
+    fn deliver(&mut self, i: usize, delta: &mut StepDelta) {
         let d = self.flight[i].take().expect("in flight");
         self.sort_flight();
-        self.arrive(d);
+        self.arrive(d, delta);
     }
 
-    fn arrive(&mut self, d: Datagram) {
+    fn arrive(&mut self, d: Datagram, delta: &mut StepDelta) {
         let Some(to) = self.net.ingress(d.src, d.dst) else {
             return;
         };
@@ -667,7 +861,7 @@ impl State {
                     self.renewed[m] |= bit(d.src);
                 }
                 if let Some(input) = received(m, &d) {
-                    self.feed(m, input, None);
+                    self.feed_with(m, input, None, delta);
                     // Safe deletion relies on the timing assumption, so ignore under chaos.
                     if self.chaotic && self.violation == Some(member::DATA_ON_DELETED) {
                         self.violation = None;
@@ -810,6 +1004,18 @@ impl State {
 
     pub fn timers(&self, m: usize) -> Vec<Wake> {
         let mut v = Vec::new();
+        self.candidate_timers(m, &mut v);
+        // Drop no-op wakes.
+        v.retain(|&w| {
+            let mut t = self.clone();
+            let mut d = StepDelta::default();
+            t.wake(m, w, &mut d);
+            t.members != self.members || t.flight != self.flight
+        });
+        v
+    }
+
+    fn candidate_timers(&self, m: usize, v: &mut Vec<Wake>) {
         if self.timer_start(m) {
             v.push(Wake::Start);
         }
@@ -821,19 +1027,23 @@ impl State {
         if !self.fast_due(A) && !self.fast_due(B) {
             v.extend(self.slow_wakes(m));
         }
-        // Drop no-op wakes.
+    }
+
+    /// Returns state-changing wakes that chaos may fire out of order.
+    fn early(&self, m: usize) -> Vec<Wake> {
+        let mut v = Vec::new();
+        self.candidate_early(m, &mut v);
         v.retain(|&w| {
             let mut t = self.clone();
-            t.wake(m, w);
+            let mut d = StepDelta::default();
+            t.wake(m, w, &mut d);
             t.members != self.members || t.flight != self.flight
         });
         v
     }
 
-    /// Returns state-changing wakes that chaos may fire out of order.
-    fn early(&self, m: usize) -> Vec<Wake> {
+    fn candidate_early(&self, m: usize, v: &mut Vec<Wake>) {
         let x = &self.members[m];
-        let mut v = Vec::new();
         if x.path.is_some() {
             v.push(Wake::Path);
         }
@@ -852,33 +1062,27 @@ impl State {
         if x.young != 0 {
             v.push(Wake::Age);
         }
-        v.retain(|&w| {
-            let mut t = self.clone();
-            t.wake(m, w);
-            t.members != self.members || t.flight != self.flight
-        });
-        v
     }
 
-    fn wake(&mut self, m: usize, w: Wake) {
+    fn wake(&mut self, m: usize, w: Wake, delta: &mut StepDelta) {
         let input = match w {
             Wake::Start => Input::Send,
             Wake::Path => Input::Timer(Timer::Path),
             Wake::Age => {
-                self.feed(m, Input::Age, None);
+                self.feed_with(m, Input::Age, None, delta);
                 let t = |s: &State| {
                     let t = &s.members[m].tunnel;
                     (t.current(), t.previous(), t.next(), t.attempt().copied())
                 };
                 let before = t(self);
-                self.feed(m, Input::Timer(Timer::Session), Some(w));
+                self.feed_with(m, Input::Timer(Timer::Session), Some(w), delta);
                 if t(self) != before {
-                    self.rescues = self.rescues.saturating_add(1);
+                    delta.rescues = delta.rescues.saturating_add(1);
                 }
                 return;
             }
             Wake::Dead => {
-                self.rescues = self.rescues.saturating_add(1);
+                delta.rescues = delta.rescues.saturating_add(1);
                 Input::Timer(Timer::Session)
             }
             Wake::Lighthouse => {
@@ -886,16 +1090,16 @@ impl State {
                 return;
             }
             Wake::Promote => {
-                self.feed(m, Input::Traffic, Some(w));
+                self.feed_with(m, Input::Traffic, Some(w), delta);
                 let retry = self.members[m].path.as_ref().map_or(0, |p| p.paths().retry);
                 let input = Input::Timer(Timer::Path);
-                self.feed(m, input, Some(w));
+                self.feed_with(m, input, Some(w), delta);
                 self.backoffs[m] |= retry;
                 return;
             }
             _ => Input::Timer(Timer::Session),
         };
-        self.feed(m, input, Some(w));
+        self.feed_with(m, input, Some(w), delta);
     }
 
     fn dies(&self, m: usize) -> bool {
@@ -984,19 +1188,19 @@ impl State {
         v
     }
 
-    pub fn step(&mut self, s: Step) {
-        let attempts = [
-            self.members[A].tunnel.attempt().copied(),
-            self.members[B].tunnel.attempt().copied(),
-        ];
-        self.act(s);
-        if self.lighthouse {
-            for m in [A, B] {
-                let started = match (attempts[m], self.members[m].tunnel.attempt()) {
-                    (None, Some(_)) => true,
-                    (Some(x), Some(y)) => y.tries < x.tries,
-                    _ => false,
-                };
+    fn finish_step(
+        &mut self,
+        attempts: [Option<crate::tunnel::Attempt>; 2],
+        delta: &mut StepDelta,
+    ) {
+        for m in [A, B] {
+            let started = match (attempts[m], self.members[m].tunnel.attempt()) {
+                (None, Some(_)) => true,
+                (Some(x), Some(y)) => y.tries < x.tries,
+                _ => false,
+            };
+            delta.started[m] = started;
+            if self.lighthouse {
                 self.started[m] = self.started[m].saturating_add(u8::from(started));
             }
         }
@@ -1004,10 +1208,142 @@ impl State {
         self.settle();
     }
 
-    fn act(&mut self, s: Step) {
-        self.steps = self.steps.saturating_add(1);
+    /// Computes all enabled `(Step, next_state, StepDelta)` transitions in one
+    /// pass without re-simulating timer/early wakes after no-op filtering.
+    #[cfg(not(kani))]
+    pub fn transitions(&self, out: &mut Vec<(Step, State, StepDelta)>) {
+        out.clear();
+        let attempts = [
+            self.members[A].tunnel.attempt().copied(),
+            self.members[B].tunnel.attempt().copied(),
+        ];
+        let push_step = |out: &mut Vec<(Step, State, StepDelta)>, s: Step| {
+            let mut t = self.clone();
+            let d = t.step(s);
+            t.canonicalize();
+            out.push((s, t, d));
+        };
+        let in_flight = self.in_flight();
+        for (i, d) in self.flight.iter().enumerate() {
+            if d.is_some() {
+                push_step(out, Step::Deliver(i));
+                if self.losses > 0 {
+                    push_step(out, Step::Lose(i));
+                }
+                let data = match d {
+                    Some(Datagram {
+                        from: Who::Member(m),
+                        msg: Msg::Direct(Inner::Data { .. }),
+                        ..
+                    }) => self.sends[*m as usize] > 0,
+                    _ => false,
+                };
+                let late = self.finale.contains(&true);
+                if self.races > 0 && data && !late && in_flight < FLIGHT {
+                    push_step(out, Step::Race(i));
+                }
+            }
+        }
+        let mut wakes = Vec::new();
+        // Under calm scheduling, timers fire only when nothing is in flight.
+        if in_flight == 0 {
+            for m in [A, B] {
+                wakes.clear();
+                self.candidate_timers(m, &mut wakes);
+                for &w in &wakes {
+                    let mut t = self.clone();
+                    let mut d = StepDelta::default();
+                    if w == Wake::Path && self.dies(m) {
+                        d.deaths = 1;
+                    }
+                    t.wake(m, w, &mut d);
+                    if t.members != self.members || t.flight != self.flight {
+                        t.finish_step(attempts, &mut d);
+                        t.canonicalize();
+                        out.push((Step::Timer(m, w), t, d));
+                    }
+                }
+            }
+        }
+        if self.chaos > 0 {
+            for (i, d) in self.flight.iter().enumerate() {
+                if d.is_some() {
+                    push_step(out, Step::Again(i));
+                }
+            }
+            for m in [A, B] {
+                wakes.clear();
+                self.candidate_early(m, &mut wakes);
+                for &w in &wakes {
+                    if out.iter().any(|(st, _, _)| *st == Step::Timer(m, w)) {
+                        continue;
+                    }
+                    let mut t = self.clone();
+                    let mut d = StepDelta::default();
+                    if w == Wake::Path && self.dies(m) {
+                        d.deaths = 1;
+                    }
+                    t.wake(m, w, &mut d);
+                    if t.members != self.members || t.flight != self.flight {
+                        t.chaos -= 1;
+                        t.chaotic = true;
+                        t.finish_step(attempts, &mut d);
+                        t.canonicalize();
+                        out.push((Step::Early(m, w), t, d));
+                    }
+                }
+            }
+        }
+        // Scripted traffic, rekeys, and network changes fire once the tunnel is up.
+        let crossing = self.cross.contains(&true);
+        for m in [A, B] {
+            let x = &self.members[m];
+            if x.top().is_some() && x.remote() != Remote::None {
+                if self.sends[m] > 0 && !crossing && in_flight < FLIGHT {
+                    push_step(out, Step::Send(m));
+                }
+                if self.rehome[m] {
+                    push_step(out, Step::Rehome(m));
+                }
+                if self.deafen[m] {
+                    push_step(out, Step::Deafen(m));
+                }
+                if self.rekeys[m] > 0 && x.primary().is_some_and(|p| x.young & bit(p) == 0) {
+                    push_step(out, Step::Rekey(m));
+                }
+            }
+        }
+        // Moves, crossings, idle expiration, and final liveness sends run once quiescent.
+        if out.is_empty() && (self.members[A].top().is_some() || self.lighthouse) {
+            if self.move_to.is_some() {
+                push_step(out, Step::Move);
+            } else if crossing {
+                push_step(out, Step::Cross);
+            } else if self.idle {
+                push_step(out, Step::Idle);
+            } else if let Some(m) = [self.first, other(self.first)]
+                .into_iter()
+                .find(|&m| !self.finale[m])
+            {
+                push_step(out, Step::Finale(m));
+            }
+        }
+    }
+
+    pub fn step(&mut self, s: Step) -> StepDelta {
+        let attempts = [
+            self.members[A].tunnel.attempt().copied(),
+            self.members[B].tunnel.attempt().copied(),
+        ];
+        let mut delta = StepDelta::default();
+        self.act(s, &mut delta);
+        self.finish_step(attempts, &mut delta);
+        delta
+    }
+
+    fn act(&mut self, s: Step, delta: &mut StepDelta) {
         match s {
-            Step::Deliver(i) => self.deliver(i),
+            Step::Deliver(i) => self.deliver(i, delta),
             Step::Lose(i) => {
                 self.flight[i] = None;
                 self.sort_flight();
@@ -1023,23 +1359,23 @@ impl State {
             }
             Step::Timer(m, w) => {
                 if w == Wake::Path && self.dies(m) {
-                    self.deaths = self.deaths.saturating_add(1);
+                    delta.deaths = delta.deaths.saturating_add(1);
                 }
-                self.wake(m, w);
+                self.wake(m, w, delta);
             }
             Step::Early(m, w) => {
                 self.chaos -= 1;
                 self.chaotic = true;
                 if w == Wake::Path && self.dies(m) {
-                    self.deaths = self.deaths.saturating_add(1);
+                    delta.deaths = delta.deaths.saturating_add(1);
                 }
-                self.wake(m, w);
+                self.wake(m, w, delta);
             }
             Step::Again(i) => {
                 self.chaos -= 1;
                 self.chaotic = true;
                 let d = self.flight[i].expect("in flight");
-                self.arrive(d);
+                self.arrive(d, delta);
             }
             Step::Move => {
                 let to = self.move_to.take().expect("a move");
@@ -1048,16 +1384,16 @@ impl State {
                     self.members[leader].ups = clawbula_machines::path::MAX_MOVES as u8;
                 }
                 self.net.moved(A, to);
-                self.feed(A, Input::Moved, None);
+                self.feed_with(A, Input::Moved, None, delta);
             }
             Step::Idle => {
                 self.idle = false;
                 self.net.forget_holes();
-                self.feed(A, Input::Resume, None);
+                self.feed_with(A, Input::Resume, None, delta);
             }
             Step::Send(m) => {
                 self.sends[m] -= 1;
-                self.feed(m, Input::Send, None);
+                self.feed_with(m, Input::Send, None, delta);
             }
             Step::Rehome(m) => {
                 self.rehome[m] = false;
@@ -1075,11 +1411,11 @@ impl State {
             }
             Step::Rekey(m) => {
                 self.rekeys[m] -= 1;
-                self.feed(m, Input::Rekey, None);
+                self.feed_with(m, Input::Rekey, None, delta);
             }
             Step::Finale(m) => {
                 self.finale[m] = true;
-                self.feed(m, Input::Send, None);
+                self.feed_with(m, Input::Send, None, delta);
             }
         }
     }

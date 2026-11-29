@@ -602,4 +602,376 @@ path_part_contract! {
     path_tick_check => crate::path::Part::Check;
 }
 
+/// One-step bisimulation for `State::compress_seq` (sender side):
+/// shifting `Member::sent` by any constant `shift` (without overflow) shifts
+/// every emitted `Inner::Data.n` by `shift` and leaves all other state and
+/// outputs identical.
+#[kani::proof]
+#[kani::unwind(64)]
+fn seq_sender_bisim() {
+    let mut x1: Member = kani::any();
+    let (ctx, clock, mut stamp1) = place();
+    let sess: u8 = kani::any();
+    let kind: clawbula_machines::node::Packet = kani::any();
+    let shift: u8 = kani::any();
+    kani::assume(x1.sent < u8::MAX);
+    let s2 = x1.sent.checked_add(shift);
+    kani::assume(s2.is_some_and(|v| v < u8::MAX));
+    let mut x2 = x1;
+    x2.sent = s2.unwrap();
+    let mut stamp2 = stamp1;
+    let mut out1 = Outbox::default();
+    let mut out2 = Outbox::default();
+    let mut m1 = Machine {
+        x: &mut x1,
+        ctx: &ctx,
+        clock,
+        stamp: &mut stamp1,
+        out: &mut out1,
+        hs: None,
+        cands: 0,
+        hi: None,
+        built: false,
+        stepped: false,
+    };
+    m1.send_on(sess, kind);
+    let mut m2 = Machine {
+        x: &mut x2,
+        ctx: &ctx,
+        clock,
+        stamp: &mut stamp2,
+        out: &mut out2,
+        hs: None,
+        cands: 0,
+        hi: None,
+        built: false,
+        stepped: false,
+    };
+    m2.send_on(sess, kind);
+    assert_eq!(stamp1, stamp2);
+    assert_eq!(x2.sent, x1.sent + shift);
+    x2.sent = x1.sent;
+    assert_eq!(x1, x2);
+    assert_eq!(out1.len, out2.len);
+    assert_eq!(out1.violation, out2.violation);
+    assert_eq!(out1.roams, out2.roams);
+    assert_eq!(out1.handshakes, out2.handshakes);
+    let mut emitted_data = false;
+    for i in 0..crate::member::OUT {
+        let mut map_inner = |inner: Inner| match inner {
+            Inner::Data {
+                sess,
+                n,
+                kind,
+                moves,
+                echo,
+                follows,
+                ack,
+                epoch,
+            } => {
+                emitted_data = true;
+                Inner::Data {
+                    sess,
+                    n: n + shift,
+                    kind,
+                    moves,
+                    echo,
+                    follows,
+                    ack,
+                    epoch,
+                }
+            }
+            other => other,
+        };
+        let expected = out1.sends[i].map(|o| match o {
+            crate::member::Out::Direct(a, inner) => crate::member::Out::Direct(a, map_inner(inner)),
+            crate::member::Out::Hub(inner) => crate::member::Out::Hub(map_inner(inner)),
+            crate::member::Out::HubKeepalive => crate::member::Out::HubKeepalive,
+        });
+        assert_eq!(out2.sends[i], expected);
+    }
+    kani::cover!(emitted_data && shift > 0, "sender emitted shifted Data");
+}
+
+/// One-step bisimulation for `State::compress_seq` (receiver side):
+/// any strictly monotone `0`-preserving relabeling of `Member::newest[*].1`
+/// and an incoming `Inner::Data.n` commutes with `Machine::newest` and leaves
+/// all other state identical.
+#[kani::proof]
+#[kani::unwind(17)]
+fn seq_receiver_bisim() {
+    let mut x1: Member = kani::any();
+    let (ctx, clock, mut stamp1) = place();
+    let sess: u8 = kani::any();
+    let n1: u8 = kani::any();
+    let epoch: u8 = kani::any();
+    // Arbitrary strictly monotone 0-preserving map on the 4 active sequence values.
+    let a = [x1.newest[0].1, x1.newest[1].1, x1.newest[2].1, n1];
+    let b: [u8; 4] = kani::any();
+    for i in 0..4 {
+        kani::assume((a[i] == 0) == (b[i] == 0));
+        for j in 0..4 {
+            kani::assume((a[i] < a[j]) == (b[i] < b[j]));
+            kani::assume((a[i] == a[j]) == (b[i] == b[j]));
+        }
+    }
+    let mut x2 = x1;
+    for i in 0..3 {
+        x2.newest[i].1 = b[i];
+    }
+    let mut stamp2 = stamp1;
+    let mut out1 = Outbox::default();
+    let mut out2 = Outbox::default();
+    let r1 = Machine {
+        x: &mut x1,
+        ctx: &ctx,
+        clock,
+        stamp: &mut stamp1,
+        out: &mut out1,
+        hs: None,
+        cands: 0,
+        hi: None,
+        built: false,
+        stepped: false,
+    }
+    .newest(sess, n1, epoch);
+    let r2 = Machine {
+        x: &mut x2,
+        ctx: &ctx,
+        clock,
+        stamp: &mut stamp2,
+        out: &mut out2,
+        hs: None,
+        cands: 0,
+        hi: None,
+        built: false,
+        stepped: false,
+    }
+    .newest(sess, b[3], epoch);
+    assert_eq!(r1, r2);
+    assert_eq!(stamp1, stamp2);
+    assert_eq!(out1, out2);
+    // Map `x1.newest[*].1` through the same bijection and compare full `Member`.
+    let mut mapped = x1;
+    for slot in &mut mapped.newest {
+        let v = slot.1;
+        for i in 0..4 {
+            if a[i] == v {
+                slot.1 = b[i];
+                break;
+            }
+        }
+    }
+    assert_eq!(mapped, x2);
+    kani::cover!(
+        r1 && x1.newest[0].0 != 0 && a[3] != b[3],
+        "receiver accepted relabeled newer Data"
+    );
+    kani::cover!(
+        !r1 && a[3] != b[3],
+        "receiver rejected relabeled stale Data"
+    );
+}
+
+/// One-step bisimulation for `State::compress_moves`:
+/// any `0`-preserving bijection on our own `moves` space (and independently on
+/// the peer's `moves` space) that preserves `clock.moves + 1` as fresh commutes
+/// with `Path::handle`.
+#[kani::proof]
+#[kani::unwind(33)]
+fn moves_path_bisim() {
+    use crate::path::{Event, Path, Probed, Tokens, View};
+    let mut p1: Path = kani::any();
+    kani::assume(p1.kept());
+    let v: View = kani::any();
+    kani::assume(v.mutant.is_none());
+    let mut now1: crate::path::Now = kani::any();
+    kani::assume(timely(&p1, &now1));
+    let mut now2 = now1;
+
+    // Arbitrary Rx event carrying peer's clock (moves = peer space, echo = our space).
+    let from = addr();
+    let peer_c1 = clawbula_machines::path::Clock {
+        moves: kani::any(),
+        echo: kani::any(),
+        follows: kani::any(),
+    };
+    let c_mask = clawbula_machines::path::Clock::MOVES;
+    kani::assume(peer_c1.moves <= c_mask && peer_c1.echo <= c_mask);
+    kani::assume(p1.clock().moves < c_mask);
+    kani::assume(p1.clock().echo <= c_mask);
+    if let Some((fc, _)) = p1.followed() {
+        kani::assume(fc.moves <= c_mask && fc.echo <= c_mask);
+    }
+
+    // Relabel our own moves space: [clock.moves, followed.echo, peer_c.echo, clock.moves + 1].
+    let our_next1 = (p1.clock().moves + 1) & c_mask;
+    let our_a = [
+        p1.clock().moves,
+        p1.followed().map_or(0, |(c, _)| c.echo),
+        peer_c1.echo,
+        our_next1,
+    ];
+    let our_b: [u16; 4] = kani::any();
+    kani::assume(our_b[0] < c_mask && our_b[3] == (our_b[0] + 1) & c_mask);
+    for i in 0..4 {
+        kani::assume(our_b[i] <= c_mask);
+        kani::assume((our_a[i] == 0) == (our_b[i] == 0));
+        for j in 0..4 {
+            kani::assume((our_a[i] == our_a[j]) == (our_b[i] == our_b[j]));
+        }
+    }
+
+    // Relabel peer's moves space: [clock.echo, followed.moves, peer_c.moves].
+    let peer_a = [
+        p1.clock().echo,
+        p1.followed().map_or(0, |(c, _)| c.moves),
+        peer_c1.moves,
+    ];
+    let peer_b: [u16; 3] = kani::any();
+    for i in 0..3 {
+        kani::assume(peer_b[i] <= c_mask);
+        kani::assume((peer_a[i] == 0) == (peer_b[i] == 0));
+        for j in 0..3 {
+            kani::assume((peer_a[i] == peer_a[j]) == (peer_b[i] == peer_b[j]));
+        }
+    }
+
+    let mut p2 = p1;
+    {
+        let parts = p2.parts_mut();
+        parts.clock.moves = our_b[0];
+        parts.clock.echo = peer_b[0];
+        if let Some((fc, _)) = parts.followed.as_mut() {
+            fc.moves = peer_b[1];
+            fc.echo = our_b[1];
+        }
+    }
+    let peer_c2 = clawbula_machines::path::Clock {
+        moves: peer_b[2],
+        echo: our_b[2],
+        follows: peer_c1.follows,
+    };
+
+    let from_opt: Option<crate::net::Addr> = if kani::any() { Some(from) } else { None };
+    let ev1 = Event::Rx {
+        from: from_opt,
+        clock: peer_c1,
+    };
+    let ev2 = Event::Rx {
+        from: from_opt,
+        clock: peer_c2,
+    };
+    let mut pr1 = Probed::default();
+    let mut pr2 = Probed::default();
+    p1.handle(&mut now1, ev1, &v, &mut Tokens, &mut pr1);
+    p2.handle(&mut now2, ev2, &v, &mut Tokens, &mut pr2);
+    assert_eq!(pr1.targets, pr2.targets);
+    assert_eq!(pr1.bad_addr, pr2.bad_addr);
+    assert_eq!(now1.up, now2.up);
+
+    // Map `p1`'s post-state clocks through the same bijections and assert full equality.
+    let map_our = |x: u16| -> u16 {
+        for i in 0..4 {
+            if our_a[i] == x {
+                return our_b[i];
+            }
+        }
+        x
+    };
+    let map_peer = |x: u16| -> u16 {
+        for i in 0..3 {
+            if peer_a[i] == x {
+                return peer_b[i];
+            }
+        }
+        x
+    };
+    let mut mapped = p1;
+    {
+        let parts = mapped.parts_mut();
+        parts.clock.moves = map_our(parts.clock.moves);
+        parts.clock.echo = map_peer(parts.clock.echo);
+        if let Some((fc, _)) = parts.followed.as_mut() {
+            fc.moves = map_peer(fc.moves);
+            fc.echo = map_our(fc.echo);
+        }
+    }
+    assert_eq!(mapped, p2);
+    kani::cover!(
+        p1.clock().moves != our_a[0] && our_a[0] != our_b[0],
+        "path moved under relabeled clock"
+    );
+}
+
+/// One-step frame proof for POR Rule 2: `Net::egress(A, ..)` only mutates
+/// `routers[lan[A] - 1]` (when `lan[A] != 0`) and leaves every other router
+/// and topology field unchanged — so `egress(A)` and `egress(B)` touch
+/// disjoint state whenever `lan[A] == 0 || lan[A] != lan[B]`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn por_net_egress_frame() {
+    use crate::net::{LANS, MAPS, Net};
+    use crate::{A, B};
+    let net: Net = kani::any();
+    kani::assume(net.lan[A] <= LANS as u8 && net.lan[B] <= LANS as u8);
+    kani::assume(net.lan[A] == 0 || net.lan[A] != net.lan[B]);
+    let dst_a = addr();
+    let mut after = net;
+    let src = after.egress(A, dst_a);
+    assert_eq!(after.lan, net.lan);
+    assert_eq!(after.multi, net.multi);
+    assert_eq!(after.rehomed, net.rehomed);
+    assert_eq!(after.crossed, net.crossed);
+    assert_eq!(after.deaf, net.deaf);
+    let r: usize = kani::any();
+    let j: usize = kani::any();
+    kani::assume(r < LANS && j < MAPS);
+    kani::assume(net.lan[A] == 0 || r != net.lan[A] as usize - 1);
+    assert_eq!(after.routers[r].nat, net.routers[r].nat);
+    assert_eq!(
+        after.routers[r].maps[j].inside,
+        net.routers[r].maps[j].inside
+    );
+    assert_eq!(after.routers[r].maps[j].dst, net.routers[r].maps[j].dst);
+    assert_eq!(
+        after.routers[r].maps[j].allowed,
+        net.routers[r].maps[j].allowed
+    );
+    kani::cover!(
+        net.lan[A] != 0 && net.lan[B] != 0 && r == net.lan[B] as usize - 1 && src.is_some(),
+        "A NAT egress leaves B's router untouched"
+    );
+}
+
+/// One-step independence proof for POR Rule 2: when `A` and `B` are on
+/// disjoint LANs, `Net::egress(A, ..)` does not change `Net::ingress` for any
+/// datagram targeting `B`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn por_net_ingress_disjoint() {
+    use crate::net::{LANS, MAPS, Net, Reach};
+    use crate::{A, B};
+    let net: Net = kani::any();
+    kani::assume(net.lan[A] <= LANS as u8 && net.lan[B] <= LANS as u8);
+    kani::assume(net.lan[A] == 0 || net.lan[A] != net.lan[B]);
+    for r in 0..LANS {
+        for j in 0..MAPS {
+            kani::assume(net.routers[r].maps[j].inside.is_none_or(|x| x < 2));
+        }
+    }
+    let dst_a = addr();
+    let pkt_src = addr();
+    let pkt_dst = addr();
+    let mut after_a = net;
+    after_a.egress(A, dst_a);
+    let before_to_b = net.ingress(pkt_src, pkt_dst) == Some(Reach::Member(B));
+    let after_to_b = after_a.ingress(pkt_src, pkt_dst) == Some(Reach::Member(B));
+    assert_eq!(before_to_b, after_to_b);
+    kani::cover!(
+        before_to_b && net.lan[A] != 0,
+        "ingress to B preserved across A NAT egress"
+    );
+}
+
 mod outage;

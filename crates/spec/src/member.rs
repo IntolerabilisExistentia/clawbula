@@ -161,6 +161,8 @@ pub struct Outbox {
     pub sends: [Option<Out>; OUT],
     pub len: usize,
     pub violation: Option<&'static str>,
+    pub roams: u8,
+    pub handshakes: u8,
 }
 
 impl Outbox {
@@ -282,11 +284,8 @@ pub struct Member {
     pub dead: bool,
     /// Upward path moves counted against `MAX_MOVES`.
     pub ups: u8,
-    /// Ghost state: authenticated source addresses heard, roam count, completed
-    /// handshakes, and explicitly deleted sessions.
+    /// Ghost state: authenticated source addresses heard and explicitly deleted sessions.
     pub heard: Set,
-    pub roams: u8,
-    pub handshakes: u8,
     pub deleted: Set,
 }
 
@@ -328,8 +327,6 @@ impl Member {
             dead: false,
             ups: 0,
             heard: 0,
-            roams: 0,
-            handshakes: 0,
             deleted: 0,
         }
     }
@@ -733,7 +730,7 @@ impl Machine<'_> {
             clock: &mut self.clock,
             view,
             hs,
-            roams: &mut x.roams,
+            roams: &mut self.out.roams,
             doubted: &mut x.doubted,
             move_heard: &mut x.move_heard,
             ups: &mut x.ups,
@@ -1005,7 +1002,7 @@ impl Machine<'_> {
         if let Via::Direct(a) = via {
             self.x.heard |= bit(a);
         }
-        self.x.handshakes = self.x.handshakes.saturating_add(1);
+        self.out.handshakes = self.out.handshakes.saturating_add(1);
         (self.hs, self.cands, self.hi) = (Some(via), cands, Some(stamp));
         self.tunnel_at(tunnel::Event::Answered(stamp));
         let ours = self.my_cands();
@@ -1024,7 +1021,7 @@ impl Machine<'_> {
         if let Via::Direct(d) = via {
             self.x.heard |= bit(d);
         }
-        self.x.handshakes = self.x.handshakes.saturating_add(1);
+        self.out.handshakes = self.out.handshakes.saturating_add(1);
         self.x.doubts_key = false;
         (self.hs, self.cands, self.hi) = (Some(via), cands, Some(stamp));
         self.tunnel_at(tunnel::Event::Completed {
@@ -1072,7 +1069,7 @@ impl Machine<'_> {
 
     /// Records `(sess, n, epoch)` if `n` is strictly newer than the last
     /// recorded packet on `sess`, returning whether it was newer.
-    fn newest(&mut self, sess: Id, n: u8, epoch: u8) -> bool {
+    pub(crate) fn newest(&mut self, sess: Id, n: u8, epoch: u8) -> bool {
         let w = &mut self.x.newest;
         let i = if w[0].0 == sess {
             0

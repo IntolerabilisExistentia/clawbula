@@ -222,8 +222,6 @@ impl Member {
             dead: x.dead,
             ups: x.ups,
             heard: set(x.heard),
-            roams: x.roams,
-            handshakes: x.handshakes,
             deleted: x.deleted,
         }
     }
@@ -265,17 +263,11 @@ impl State {
             hubbed: s.hubbed,
             public: swap(s.public),
             lowest: swap(s.lowest),
-            deaths: s.deaths,
-            rescues: s.rescues,
-            recovery: swap(s.recovery),
-            shook: swap(s.shook),
-            shaken: s.shaken,
             backoffs: [set(s.backoffs[B]), set(s.backoffs[A])],
             renewed: [set(s.renewed[B]), set(s.renewed[A])],
             lighthouse: s.lighthouse,
             started: swap(s.started),
             late: swap(s.late),
-            steps: s.steps,
             violation: s.violation,
         }
     }
