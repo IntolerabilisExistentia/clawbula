@@ -311,7 +311,8 @@ fn junk_before_a_keepalive_on_new_sockets() {
     sim.nodes[a].out.epoch += 1;
     let p = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 2, 1, b"one way");
     sim.send_tun(b, &p);
-    sim.advance(Duration::from_secs(12), ms(500));
+    // Max passive keepalive delay is KEEPALIVE_TIMEOUT * (1 + KEEPALIVE_JITTER) = 12s.
+    sim.advance(Duration::from_secs(13), ms(500));
     assert_eq!(sim.nodes[a].take_tun(), vec![p]);
     let mut to_b = kinds(&sim, &seen.borrow(), a, b);
     to_b.retain(|k| *k != Some(Sent::PathProbeReply));
