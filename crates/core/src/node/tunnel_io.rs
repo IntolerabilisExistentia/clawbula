@@ -245,7 +245,7 @@ impl RoundBuilder<'_> {
         })
     }
 
-    fn build(&mut self, tries: u8) -> Option<Built<NodeTypes>> {
+    fn build(&mut self, tries: u8, msg1_tries: u8) -> Option<Built<NodeTypes>> {
         let pki = self.pki.clone();
         let psk = pki.credential.psks.for_attempt(u32::from(tries).max(1));
         let Some(rs) = self.keys.get(self.vpn, self.now.unix_secs()) else {
@@ -263,6 +263,7 @@ impl RoundBuilder<'_> {
         } else {
             Vec::new()
         };
+        let peer_msg2_min = self.keys.peer_msg2_min(self.vpn, self.now.unix_secs());
         let (init, msg) = match Initiator::new(
             cred,
             psk,
@@ -276,7 +277,10 @@ impl RoundBuilder<'_> {
                 ),
             ),
             &cands,
-            Pad::Retry(tries),
+            Pad::Retry {
+                tries: msg1_tries,
+                floor: peer_msg2_min,
+            },
         ) {
             Ok(x) => x,
             Err(e) => {
@@ -406,6 +410,19 @@ impl Node {
         }
         match a {
             Action::Build { tries } => {
+                let has_key = ctl.hs.keys.get(key, now.unix_secs()).is_some();
+                let msg1_tries = if has_key {
+                    ctl.tunnels
+                        .with(key, |m| {
+                            let p = m.attempt_payload()?;
+                            p.msg1_tries = p.msg1_tries.saturating_add(1);
+                            Some(p.msg1_tries)
+                        })
+                        .flatten()
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
                 let round = RoundBuilder {
                     node: self,
                     now,
@@ -415,7 +432,7 @@ impl Node {
                     keys: &ctl.hs.keys,
                     lighthouse: &ctl.lighthouse,
                 }
-                .build(tries);
+                .build(tries, msg1_tries);
                 return self.tunnel_event(ctl, now, key, Event::Built { tries, round }, out);
             }
             Action::Send {

@@ -115,6 +115,9 @@ pub struct Pending {
     pub(crate) hinted: bool,
     /// Index of the companion certificate request ([`Round::ask`]) registered in `by_index`.
     pub(crate) asked: Option<u32>,
+    /// Number of `Msg1` rounds built in this attempt (separate from `CertRequest`
+    /// tries so the first `Msg1` after a `CertReply` uses the default length range).
+    pub(crate) msg1_tries: u8,
 }
 
 impl std::fmt::Debug for Pending {

@@ -15,9 +15,10 @@ use crate::wire::{self, INDEX_LEN, MSG1_BASE, MSG1_MAX, MSG2_BASE};
 pub enum Pad {
     /// A random length in the valid range.
     Random,
-    /// A random length for handshake attempt `tries` (1-based), raising the
-    /// length floor on retries so large-cert responders fit without stalling.
-    Retry(u8),
+    /// A random length for handshake attempt `tries` (1-based) with at least
+    /// `floor` bytes, raising the length floor on retries so large-cert
+    /// responders fit without stalling.
+    Retry { tries: u8, floor: usize },
     /// This total datagram length, clamped to what is valid. For tests and vectors.
     Total(usize),
 }
@@ -26,7 +27,7 @@ impl Pad {
     /// The datagram length, within `lo..=hi`.
     fn pick(self, (lo, hi): (usize, usize)) -> usize {
         match self {
-            Pad::Random | Pad::Retry(_) => crate::random::in_range(lo, hi),
+            Pad::Random | Pad::Retry { .. } => crate::random::in_range(lo, hi),
             Pad::Total(n) => n.clamp(lo, hi),
         }
     }
@@ -113,7 +114,7 @@ impl Initiator {
         );
         let min = MSG1_BASE + cert.len() + cands_len(cands);
         let range = match pad {
-            Pad::Retry(tries) => crate::obfs::msg1_lens_for_try(min, tries),
+            Pad::Retry { tries, floor } => crate::obfs::msg1_lens_for_try(min.max(floor), tries),
             Pad::Random | Pad::Total(_) => crate::obfs::msg1_lens(min),
         };
         let total = pad.pick(range);
