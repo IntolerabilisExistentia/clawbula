@@ -1327,7 +1327,8 @@ mod recovery_search {
             x.doubts_key = x.key && mix64(z2).is_multiple_of(2);
         }
         s.flight = [None; FLIGHT];
-        for k in 0..r(g.flight_max + 1) as usize {
+        let n = r(g.flight_max + 1) as usize;
+        for slot in s.flight.iter_mut().take(n) {
             let sess = id(&mut r);
             let inner = match r(7) {
                 0 => Inner::CertRequest { round: sess },
@@ -1399,7 +1400,7 @@ mod recovery_search {
                     },
                     _ => inner,
                 };
-                s.flight[k] = Some(Datagram {
+                *slot = Some(Datagram {
                     src: public(m),
                     dst,
                     from: Who::Member(m as u8),
@@ -1407,7 +1408,7 @@ mod recovery_search {
                 });
                 continue;
             }
-            s.flight[k] = Some(if r(2) == 0 {
+            *slot = Some(if r(2) == 0 {
                 Datagram {
                     src: public(m),
                     dst: crate::net::HUB,
