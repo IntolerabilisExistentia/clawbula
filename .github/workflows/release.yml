@@ -45,7 +45,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install --yes musl-tools pacman-package-manager fakeroot zstd
+          sudo apt-get install --yes musl-tools pacman-package-manager fakeroot zstd libarchive-tools
 
       - name: Build Linux tarball, Debian, and Arch packages
         env:
