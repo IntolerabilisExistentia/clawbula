@@ -284,7 +284,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "clawbula-cert"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-core"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "aes",
  "arc-swap",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-daemon"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clap",
  "clawbula-core",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-jni"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clawbula-core",
  "clawbula-net",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-machines"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "libc",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-model"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clawbula-core",
  "clawbula-machines",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-net"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clawbula-core",
  "ipnet",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "clawbula-spec"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clawbula-machines",
 ]
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.6"
+version = "0.2.0"
 
 [[package]]
 name = "zerocopy"
