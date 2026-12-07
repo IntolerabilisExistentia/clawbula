@@ -27,6 +27,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../../Cargo.lock;
   cargoBuildFlags = cargoPackageFlags;
   cargoTestFlags = cargoPackageFlags;
+  checkType = "debug";
 
   postInstall = ''
     install -Dm644 examples/config.toml "$out/share/doc/clawbula/config.toml"

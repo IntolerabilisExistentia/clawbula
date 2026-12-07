@@ -62,7 +62,7 @@ From your system flake directory, run `nix flake lock` and commit `flake.nix` an
 sudo nixos-rebuild switch --flake .#YOUR_HOST
 ```
 
-This installs `clawbula` and `clawbula-cert` system-wide. A separate systemd configuration can run the daemon at boot.
+This installs `clawbula` and `clawbula-cert` system-wide. The unit files in `packaging/systemd/` assume `/usr/bin` and don't work on NixOS as-is; running the daemon at boot requires a NixOS service definition, which this package does not yet provide.
 
 ## Linux (systemd)
 
